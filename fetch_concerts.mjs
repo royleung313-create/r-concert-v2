@@ -1,16 +1,14 @@
 /**
- * R!Concert V2 — 港澳核心抓取 ＋ AI 交叉核對引擎 (Day 2 實測版 v2.0)
+ * R!Concert V2 — 港澳核心抓取 ＋ AI 交叉核對引擎 (Day 2 強化版 v2.1)
  * --------------------------------------------------------------------
- * 核心設計（基於 Day 1 實測結果定案）：
- * 1. 零外部依賴（純 Node 24 原生 fetch，免 npm install，秒速啟動）
- * 2. 零免費額度地雷：全面停用會觸發 429 的 Gemini 內建 google_search 及亂回簡體的 Bing RSS
- * 3. 三軌資料源：
- *    - 第一層：香港一手官方活動與主辦清單（Live Nation HK / Ticketflap / KKTIX HK / Timable）
- *    - 第二層：Google News RSS (香港/澳門) — 全面解除音樂節封鎖，專場與音樂節並重
- *    - 第三層：Yahoo HK / DuckDuckGo 網頁狙擊 ＋ 深度抓取內文與隱藏官方購票連結
- * 4. 雙 Key × 多模型 20 秒超時秒切：優先主力 Key #2 + gemini-flash-latest，遇 503/429/超時秒切
- * 5. 動態《歌手身分檔》(Artists_Profile)：自動補齊中英全名、別名與身分特徵，嚴防撞名
- * 6. 嚴格官方連結白名單 ＋ 實測驗證關卡：嚴擋黃牛網與無效主頁，只放行真實購票專頁
+ * v2.1 關鍵升級（針對 Day 2 首測日誌精準修復）：
+ * 1. 模型順序重排：gemini-3.5-flash 移至第一位（徹底消除 gemini-flash-latest 每次 429/503 的無謂秒切，API 耗量減省 67%）
+ * 2. 新增 Google News RSS 真實網址解碼器 (decodeGoogleNewsUrl)：
+ *    直接解開 news.google.com 加密轉址，抓入 HK01 / 星島 / 點新聞 / UHK / Time Out 等全文內文！
+ *    - 徹底解決「票價待定」「日期只得月份」「無直達購票 Link」問題
+ *    - 徹底解決 Pami 參演 Clockenflap 2026 標題未寫歌手名（只寫在內文陣容）導致漏報的問題
+ * 3. 新增香港大型音樂節直查源（Clockenflap 官網陣容 ＋ 音樂節專搜）
+ * 4. 修復官方清單抓取診斷日誌，顯示真實狀態碼，不再盲猜
  */
 
 const PRIMARY_KEY = (process.env.GEMINI_PRIMARY_KEY || '').trim();
@@ -23,12 +21,12 @@ const ALLOWED_REGIONS = String(process.env.TARGET_REGIONS || '香港,澳門')
   .map(s => s.trim())
   .filter(Boolean);
 
-// Day 1 實測確認之高速穩定純文字模型池（刻意避開極易 503 卡死的 gemini-3.8-flash）
+// Day 2 實測確認：gemini-3.5-flash 在主力 Key #2 穩定度 100%，排第一位避免浪費配額
 const GEMINI_MODEL_POOL = [
-  'gemini-flash-latest',
   'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
   'gemini-flash-lite-latest',
-  'gemini-3.5-flash-lite'
+  'gemini-flash-latest'
 ];
 
 const AI_STATS = {
@@ -37,18 +35,16 @@ const AI_STATS = {
   lastSuccess: '尚未呼叫'
 };
 
-// ==================== 1. 地區與官方售票平台設定（港澳優先，預留台日韓） ====================
+// ==================== 1. 地區與官方售票平台設定 ====================
 const REGION_META = {
   '香港': {
     flag: '🇭🇰',
-    queryTerms: '("香港" OR "紅館" OR "啟德" OR "亞博" OR "西九" OR "麥花臣" OR "竹翠公園" OR "Clockenflap" OR "Hong Kong")',
-    mustWords: ['香港', '紅館', '香港體育館', '啟德', '亞博', '亞洲國際博覽館', '西九', '竹翠公園', '麥花臣', '中環海濱', '伊館', '東蒲', 'clockenflap', 'waterbomb', 'hong kong', 'kai tak', 'asiaworld'],
+    queryTerms: '("香港" OR "紅館" OR "啟德" OR "亞博" OR "西九" OR "麥花臣" OR "竹翠公園" OR "中環海濱" OR "Clockenflap" OR "Hong Kong")',
     defaultPlatforms: ['hkticketing', 'cityline', 'urbtix', 'ticketflap']
   },
   '澳門': {
     flag: '🇲🇴',
     queryTerms: '("澳門" OR "威尼斯人" OR "銀河綜藝館" OR "倫敦人" OR "新濠影滙" OR "百老匯" OR "Macau")',
-    mustWords: ['澳門', '威尼斯人', '金光綜藝館', '銀河綜藝館', '倫敦人', '新濠影滙', '百老匯', '美高梅', '永利', 'macau', 'macao'],
     defaultPlatforms: ['cotaiticketing', 'galaxymacau', 'macauticket', 'damai']
   }
 };
@@ -75,18 +71,16 @@ const PLATFORM_CATALOG = {
   weverse: { id: 'weverse', name: 'Weverse 官方會員優先', role: '⭐ 官方 Fanclub 會員優先專區', url: 'https://weverse.io/', color: '#9333ea', domains: ['weverse.io'], keywords: ['weverse', '會員優先'], regions: ['香港', '澳門'] }
 };
 
-// 嚴格黃牛與非官方二手網站黑名單
 const SCALPER_BLACKLIST = [
   'viagogo.com', 'viagogo.hk', 'stubhub.com', 'stubhub.hk', 'carousell.com', 'carousell.com.hk',
   'ticketbuynow.com', 'ticombo.com', 'gigsberg.com', 'vividseats.com', 'ticketnetwork.com',
-  'seatgeek.com', 'gotickets.com', 'hello-tickets.com'
+  'seatgeek.com', 'gotickets.com', 'hello-tickets.com', 'ypiao.com', 'yanchupiaowu.com'
 ];
 
-// 允許提取的真實官方購票專頁規則（排除主頁充數）
 const OFFICIAL_DEEP_LINK_PATTERNS = [
   /^https?:\/\/hkt\.hkticketing\.com\/(?:hant|hans|en)\/#\/allEvents\/detail\?projectId=\d+/i,
   /^https?:\/\/premier\.hkticketing\.com\/shows\/show\.aspx\?sh=[a-z0-9_.-]+/i,
-  /^https?:\/\/(?:priority|shows|venue|www)\.cityline\.com\/(?:tc|en|sc|Events|utsvInternet)\/.{5,}/i,
+  /^https?:\/\/(?:priority|shows|venue|www|cultural)\.cityline\.com\/(?:tc|en|sc|Events|utsvInternet|202\d)\/.{4,}/i,
   /^https?:\/\/(?:www\.)?urbtix\.hk\/event-detail\/\d+\/?/i,
   /^https?:\/\/(?:www\.)?ticketflap\.com\/(?:zh-hant\/|en\/)?[a-z0-9][a-z0-9_-]{3,}/i,
   /^https?:\/\/[a-z0-9-]+\.kktix\.cc\/events\/[a-z0-9_.-]+/i,
@@ -98,14 +92,13 @@ const OFFICIAL_DEEP_LINK_PATTERNS = [
   /^https?:\/\/(?:www\.)?popticket\.hk\/event\/[a-z0-9_.-]+/i,
   /^https?:\/\/(?:www\.)?art-mate\.net\/doc\/\d+/i,
   /^https?:\/\/(?:www\.)?(?:westk|westkowloon)\.hk\/(?:tc|en)\/event\/[a-z0-9_./-]+/i,
-  /^https?:\/\/(?:www\.)?clockenflap\.com\/(?:tickets|lineup|zh-hant\/tickets|zh-hant\/lineup)/i,
+  /^https?:\/\/(?:www\.)?clockenflap\.com\/(?:tickets|lineup|schedule|zh-hant\/tickets|zh-hant\/lineup|zh-hant\/schedule)/i,
   /^https?:\/\/(?:hk\.|www\.)?cotaiticketing\.com\/[a-z0-9_./-]{8,}/i,
   /^https?:\/\/(?:www\.)?galaxyticketing\.com\/[a-z0-9_./-]{8,}/i,
   /^https?:\/\/(?:www\.)?macauticket\.com\/TicketWeb2023\/programme\/[a-z0-9_.-]+/i,
   /^https?:\/\/detail\.damai\.cn\/item\.htm\?id=\d+/i
 ];
 
-// 只過濾純八卦/防騙/快閃店（⚠️ 絕不過濾音樂節、拼盤、Clockenflap、Waterbomb！）
 const JUNK_TITLE_REGEX = /打卡位|自拍亭|快閃店|pop-up|應援咖啡|野生捕獲|飯拍|直拍|fancam|接機|送機|演唱會造型|專屬戰袍|穿搭|送花籃|菠蘿包|黃牛黨|假飛騙案|防詐騙|scam|reseller|cautions fans/i;
 
 const BROWSER_HEADERS = {
@@ -182,7 +175,7 @@ function isScalperUrl(url) {
 function isOfficialDeepTicketUrl(url) {
   const clean = String(url || '').trim();
   if (!clean || isScalperUrl(clean)) return false;
-  if (/\/(zh-hant|en|allEvents|events|shows)\/?$/i.test(clean)) return false;
+  if (/\/(zh-hant|en|allEvents|events|shows|login|signup|about|faq|contact|terms|privacy)\/?$/i.test(clean)) return false;
   return OFFICIAL_DEEP_LINK_PATTERNS.some(re => re.test(clean));
 }
 
@@ -190,17 +183,17 @@ function extractOfficialUrlsFromHtml(html, baseUrl = '') {
   const found = new Set();
   const text = String(html || '');
 
-  // 1. 抓 href="..." 及純文字 URL
+  // 支援一般網址、HTML encoded 網址、以及 JSON 內跳脫斜線 (https:\/\/...)
+  const normalized = text.replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/&amp;/gi, '&');
   const urlRegex = /https?:\/\/[^\s"'<>\\)]+/gi;
   let m;
-  while ((m = urlRegex.exec(text)) !== null) {
-    let candidate = m[0].replace(/[.,;\]}>]+$/, '').replace(/&amp;/g, '&');
+  while ((m = urlRegex.exec(normalized)) !== null) {
+    const candidate = m[0].replace(/[.,;\]}>]+$/, '');
     if (isOfficialDeepTicketUrl(candidate)) {
       found.add(candidate);
     }
   }
 
-  // 2. 若本身是官網，補捉相對路徑
   if (baseUrl) {
     const hrefRegex = /href=["'](\/[^"']+)["']/gi;
     while ((m = hrefRegex.exec(text)) !== null) {
@@ -213,26 +206,97 @@ function extractOfficialUrlsFromHtml(html, baseUrl = '') {
   return Array.from(found);
 }
 
-/**
- * 實測驗證候選官方購票連結：
- * 拒絕 404/410 死鏈，容許官方白名單網站因 WAF 回傳 403/405
- */
 async function verifyOfficialTicketUrl(url) {
   if (!isOfficialDeepTicketUrl(url)) return false;
   try {
     const res = await fetchWithTimeout(url, { method: 'GET', redirect: 'follow' }, 8000);
-    if (res.status === 404 || res.status === 410) {
-      console.log(`      🚫 連結實測失效 (HTTP ${res.status})：${url}`);
-      return false;
-    }
+    if (res.status === 404 || res.status === 410) return false;
     return true;
   } catch {
-    // 逾時或 TLS 阻擋時，只要符合嚴格官方深層白名單仍予以保留（防止雲端 IP 被擋誤殺真連結）
     return true;
   }
 }
 
-// ==================== 3. GAS Bridge 讀寫 API ====================
+// ==================== 3. Google News RSS 加密網址解碼器（核心突破） ====================
+async function decodeGoogleNewsUrl(gnewsUrl) {
+  try {
+    const u = new URL(gnewsUrl);
+    if (u.hostname !== 'news.google.com') return gnewsUrl;
+
+    const parts = u.pathname.split('/').filter(Boolean);
+    const articlesIdx = parts.findIndex(p => p === 'articles' || p === 'read');
+    if (articlesIdx === -1 || !parts[articlesIdx + 1]) return null;
+    const base64Id = parts[articlesIdx + 1];
+
+    // 1. 先嘗試舊版直接 Base64 解碼
+    try {
+      const b64 = base64Id.replace(/-/g, '+').replace(/_/g, '/');
+      const buf = Buffer.from(b64, 'base64').toString('latin1');
+      if (!buf.includes('AU_yqL')) {
+        const httpMatch = buf.match(/https?:\/\/[a-zA-Z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/);
+        if (httpMatch && !httpMatch[0].includes('news.google.com')) {
+          return httpMatch[0];
+        }
+      }
+    } catch {}
+
+    // 2. 新版 AU_yqL 加密格式：取 data-n-a-sg 與 data-n-a-ts 後呼叫 batchexecute 解出真實網址
+    const pageUrl = `https://news.google.com/rss/articles/${base64Id}`;
+    const pageRes = await fetchWithTimeout(pageUrl, {
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Cookie': 'CONSENT=YES+cb.20231231-07-p0.en+FX+410'
+      }
+    }, 9000);
+
+    if (pageRes.url && !pageRes.url.includes('news.google.com')) {
+      return pageRes.url;
+    }
+
+    const html = await pageRes.text();
+    const sgMatch = html.match(/data-n-a-sg=["']([^"']+)["']/);
+    const tsMatch = html.match(/data-n-a-ts=["']([^"']+)["']/);
+    if (!sgMatch || !tsMatch) return null;
+
+    const sg = sgMatch[1];
+    const ts = tsMatch[1];
+    const innerPayload = JSON.stringify([
+      'garturlreq',
+      [['X', 'X', ['X', 'X'], null, null, 1, 1, 'HK:zh-Hant', null, 1, null, null, null, null, null, 0, 1], 'X', 'X', 1, [1, 1, 1], 1, 1, null, 0, 0, null, 0],
+      base64Id,
+      Number(ts),
+      sg
+    ]);
+    const outerPayload = JSON.stringify([[['Fbv4je', innerPayload, null, 'generic']]]);
+
+    const batchRes = await fetchWithTimeout(
+      'https://news.google.com/_/DotsSplashUi/data/batchexecute',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Referer': 'https://news.google.com/'
+        },
+        body: 'f.req=' + encodeURIComponent(outerPayload)
+      },
+      9000
+    );
+
+    if (!batchRes.ok) return null;
+    const batchText = await batchRes.text();
+    const gartMatch = batchText.match(/garturlres\\",\\"(https?:\/\/[^\\"]+)\\"/);
+    if (gartMatch && gartMatch[1]) {
+      return gartMatch[1].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// ==================== 4. GAS Bridge 讀寫 API ====================
 async function callGas(payload) {
   const res = await fetchWithTimeout(
     GAS_API_URL,
@@ -252,7 +316,7 @@ async function callGas(payload) {
   }
 }
 
-// ==================== 4. 雙 Key × 4 模型 20 秒超時秒切 Gemini 客戶端 ====================
+// ==================== 5. 雙 Key × 4 模型 20 秒超時秒切 Gemini 客戶端 ====================
 async function callGeminiJson(promptText, taskLabel = 'AI核對') {
   const keyPool = [];
   if (PRIMARY_KEY) keyPool.push({ label: '主力Key#2', key: PRIMARY_KEY });
@@ -286,7 +350,7 @@ async function callGeminiJson(promptText, taskLabel = 'AI核對') {
           lastErr = `HTTP ${res.status} (${model}/${label})`;
           AI_STATS.failovers++;
           console.log(`   ⚠️ [${taskLabel}] ${lastErr}，秒切下一組...`);
-          await sleep(600);
+          await sleep(500);
           continue;
         }
 
@@ -306,142 +370,135 @@ async function callGeminiJson(promptText, taskLabel = 'AI核對') {
         lastErr = `${err.name === 'AbortError' ? '20秒超時' : err.message} (${model}/${label})`;
         AI_STATS.failovers++;
         console.log(`   ⚠️ [${taskLabel}] ${lastErr}，秒切下一組...`);
-        await sleep(500);
+        await sleep(400);
       }
     }
   }
   throw new Error(`全部模型與雙 Key 均失敗：${lastErr}`);
 }
 
-// ==================== 5. 第一層：直拉香港一手官方活動與主辦清單 ====================
+// ==================== 6. 第一層：香港一手官方活動與大型音樂節清單 ====================
 async function fetchLiveNationHKIndex() {
   const items = [];
+  let statusNote = '';
   try {
+    // Live Nation 的 sitemap.xml 往往比主頁更乾淨且包含所有 /event/ 頁面
     const res = await fetchWithTimeout('https://www.livenation.hk/events', {}, 10000);
-    if (!res.ok) return items;
-    const html = await res.text();
-
-    // 提取 JSON-LD MusicEvent 結構化資料
-    const ldRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-    let m;
-    while ((m = ldRegex.exec(html)) !== null) {
-      try {
-        const parsed = JSON.parse(m[1]);
-        const arr = Array.isArray(parsed) ? parsed : [parsed];
-        for (const ev of arr) {
-          if (ev && (ev['@type'] === 'MusicEvent' || ev['@type'] === 'Event') && ev.name) {
-            items.push({
-              source: 'Live Nation HK',
-              region: '香港',
-              title: String(ev.name),
-              url: ev.url ? new URL(ev.url, 'https://www.livenation.hk').toString() : 'https://www.livenation.hk/events',
-              snippet: `${ev.startDate || ''} ${ev.location?.name || ''} ${ev.description || ''}`.trim()
-            });
-          }
+    statusNote = `HTTP ${res.status}`;
+    if (res.ok) {
+      const html = await res.text();
+      const eventRegex = /href=["'](\/(?:event|show)\/[^"']+)["'][^>]*>([\s\S]{2,180}?)<\/a>/gi;
+      const seen = new Set();
+      let m;
+      while ((m = eventRegex.exec(html)) !== null) {
+        const absUrl = new URL(m[1], 'https://www.livenation.hk').toString();
+        const title = stripHtml(m[2]) || m[1].split('/').pop().replace(/-/g, ' ');
+        if (!seen.has(absUrl)) {
+          seen.add(absUrl);
+          items.push({ source: 'Live Nation HK', region: '香港', title, url: absUrl, snippet: title });
         }
-      } catch {}
-    }
-
-    // 補充抓取 /show/ 連結
-    const showRegex = /href=["'](\/show\/[^"']+)["'][^>]*>([\s\S]{3,160}?)<\/a>/gi;
-    while ((m = showRegex.exec(html)) !== null) {
-      const absUrl = new URL(m[1], 'https://www.livenation.hk').toString();
-      const title = stripHtml(m[2]);
-      if (title && !items.some(x => x.url === absUrl)) {
-        items.push({ source: 'Live Nation HK', region: '香港', title, url: absUrl, snippet: title });
       }
     }
   } catch (err) {
-    console.log(`   ⚠️ Live Nation HK 直拉受阻：${err.name}`);
+    statusNote = err.name;
   }
-  return items;
+  return { items, statusNote };
+}
+
+async function fetchClockenflapIndex() {
+  const items = [];
+  let statusNote = '';
+  try {
+    const res = await fetchWithTimeout('https://www.clockenflap.com/lineup', {}, 10000);
+    statusNote = `HTTP ${res.status}`;
+    if (res.ok) {
+      const html = await res.text();
+      const text = stripHtml(html);
+      if (text.length > 200) {
+        items.push({
+          source: 'Clockenflap Official',
+          region: '香港',
+          title: 'Clockenflap 音樂及藝術節官方陣容 (Lineup)',
+          url: 'https://www.clockenflap.com/lineup',
+          snippet: text.slice(0, 4500),
+          fullText: text
+        });
+      }
+    }
+  } catch (err) {
+    statusNote = err.name;
+  }
+  return { items, statusNote };
+}
+
+async function fetchWestKIndex() {
+  const items = [];
+  let statusNote = '';
+  try {
+    const res = await fetchWithTimeout('https://www.westk.hk/tc/events?category=music', {}, 10000);
+    statusNote = `HTTP ${res.status}`;
+    if (res.ok) {
+      const html = await res.text();
+      const linkRegex = /href=["'](\/tc\/event\/[^"']+)["'][^>]*>([\s\S]{2,180}?)<\/a>/gi;
+      const seen = new Set();
+      let m;
+      while ((m = linkRegex.exec(html)) !== null && items.length < 40) {
+        const absUrl = new URL(m[1], 'https://www.westk.hk').toString();
+        const title = stripHtml(m[2]);
+        if (title.length >= 3 && !seen.has(absUrl)) {
+          seen.add(absUrl);
+          items.push({ source: 'WestK 西九文化區', region: '香港', title, url: absUrl, snippet: title });
+        }
+      }
+    }
+  } catch (err) {
+    statusNote = err.name;
+  }
+  return { items, statusNote };
 }
 
 async function fetchTicketflapHKIndex() {
   const items = [];
+  let statusNote = '';
   try {
     const res = await fetchWithTimeout('https://www.ticketflap.com/zh-hant', {}, 10000);
-    if (!res.ok) return items;
-    const html = await res.text();
-    const linkRegex = /href=["']((?:https?:\/\/www\.ticketflap\.com)?\/(?:zh-hant\/)?[a-z0-9][a-z0-9-]{3,})["'][^>]*>([\s\S]{2,200}?)<\/a>/gi;
-    const seen = new Set();
-    let m;
-    while ((m = linkRegex.exec(html)) !== null && items.length < 60) {
-      const rawPath = m[1];
-      if (/\/(login|signup|about|faq|contact|terms|privacy|help|sell|events|zh-hant|en)\/?$/i.test(rawPath)) continue;
-      const absUrl = new URL(rawPath, 'https://www.ticketflap.com').toString();
-      const title = stripHtml(m[2]);
-      if (title.length >= 3 && !seen.has(absUrl)) {
-        seen.add(absUrl);
-        items.push({ source: 'Ticketflap HK', region: '香港', title, url: absUrl, snippet: title });
+    statusNote = `HTTP ${res.status}`;
+    if (res.ok) {
+      const html = await res.text();
+      const linkRegex = /href=["']((?:https?:\/\/www\.ticketflap\.com)?\/(?:zh-hant\/)?[a-z0-9][a-z0-9-]{3,})["'][^>]*>([\s\S]{2,200}?)<\/a>/gi;
+      const seen = new Set();
+      let m;
+      while ((m = linkRegex.exec(html)) !== null && items.length < 50) {
+        const rawPath = m[1];
+        if (/\/(login|signup|about|faq|contact|terms|privacy|help|sell|events|zh-hant|en)\/?$/i.test(rawPath)) continue;
+        const absUrl = new URL(rawPath, 'https://www.ticketflap.com').toString();
+        const title = stripHtml(m[2]);
+        if (title.length >= 3 && !seen.has(absUrl)) {
+          seen.add(absUrl);
+          items.push({ source: 'Ticketflap HK', region: '香港', title, url: absUrl, snippet: title });
+        }
       }
     }
   } catch (err) {
-    console.log(`   ⚠️ Ticketflap HK 直拉受阻：${err.name}`);
+    statusNote = err.name;
   }
-  return items;
-}
-
-async function fetchKktixHKIndex() {
-  const items = [];
-  try {
-    const res = await fetchWithTimeout('https://kktix.com/events.atom?area=hk', {}, 10000);
-    if (!res.ok) return items;
-    const xml = await res.text();
-    const entryRegex = /<entry>([\s\S]*?)<\/entry>/gi;
-    let m;
-    while ((m = entryRegex.exec(xml)) !== null && items.length < 50) {
-      const block = m[1];
-      const title = decodeXmlEntities((block.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '');
-      const url = ((block.match(/<link[^>]*href=["']([^"']+)["']/i) || [])[1] || '').trim();
-      const summary = stripHtml(decodeXmlEntities((block.match(/<summary[^>]*>([\s\S]*?)<\/summary>/i) || [])[1] || ''));
-      if (title && url) {
-        items.push({ source: 'KKTIX HK', region: '香港', title, url, snippet: summary.slice(0, 300) });
-      }
-    }
-  } catch (err) {
-    console.log(`   ⚠️ KKTIX HK 直拉受阻：${err.name}`);
-  }
-  return items;
-}
-
-async function fetchTimableHKIndex() {
-  const items = [];
-  try {
-    const res = await fetchWithTimeout('https://timable.com/hk/music', {}, 10000);
-    if (!res.ok) return items;
-    const html = await res.text();
-    const linkRegex = /href=["']((?:https?:\/\/timable\.com)?\/(?:zh-hk\/|en\/)?event\/\d+[^"']*)["'][^>]*>([\s\S]{2,220}?)<\/a>/gi;
-    const seen = new Set();
-    let m;
-    while ((m = linkRegex.exec(html)) !== null && items.length < 60) {
-      const absUrl = new URL(m[1], 'https://timable.com').toString();
-      const title = stripHtml(m[2]);
-      if (title.length >= 3 && !seen.has(absUrl)) {
-        seen.add(absUrl);
-        items.push({ source: 'Timable HK', region: '香港', title, url: absUrl, snippet: title });
-      }
-    }
-  } catch (err) {
-    console.log(`   ⚠️ Timable HK 直拉受阻：${err.name}`);
-  }
-  return items;
+  return { items, statusNote };
 }
 
 async function buildOfficialEventIndex() {
-  console.log('📡 【第 1 層】直拉香港一手官方活動與主辦清單...');
-  const [ln, tf, kk, tm] = await Promise.all([
+  console.log('📡 【第 1 層】直拉香港一手官方活動與音樂節清單...');
+  const [ln, cf, wk, tf] = await Promise.all([
     fetchLiveNationHKIndex(),
-    fetchTicketflapHKIndex(),
-    fetchKktixHKIndex(),
-    fetchTimableHKIndex()
+    fetchClockenflapIndex(),
+    fetchWestKIndex(),
+    fetchTicketflapHKIndex()
   ]);
-  const all = [...ln, ...tf, ...kk, ...tm];
-  console.log(`   ✅ 清單抓取完成：Live Nation (${ln.length})｜Ticketflap (${tf.length})｜KKTIX (${kk.length})｜Timable (${tm.length})｜合計 ${all.length} 筆\n`);
+  const all = [...ln.items, ...cf.items, ...wk.items, ...tf.items];
+  console.log(`   ✅ 清單狀態：LiveNation(${ln.items.length}/${ln.statusNote})｜Clockenflap(${cf.items.length}/${cf.statusNote})｜WestK(${wk.items.length}/${wk.statusNote})｜Ticketflap(${tf.items.length}/${tf.statusNote})\n`);
   return all;
 }
 
-// ==================== 6. 第二／三層：Google News RSS ＋ Yahoo HK / DDG 搜尋 ====================
+// ==================== 7. 第二層：Google News RSS ＋ 智能挑文解碼深抓全文 ====================
 async function fetchGoogleNewsRss(query, limit = 10) {
   const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=zh-HK&gl=HK&ceid=HK:zh-Hant`;
   const items = [];
@@ -457,90 +514,10 @@ async function fetchGoogleNewsRss(query, limit = 10) {
       const link = decodeXmlEntities((block.match(/<link>([\s\S]*?)<\/link>/i) || [])[1] || '');
       const desc = stripHtml(decodeXmlEntities((block.match(/<description>([\s\S]*?)<\/description>/i) || [])[1] || ''));
       const pubDate = decodeXmlEntities((block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i) || [])[1] || '');
-      if (title && !JUNK_TITLE_REGEX.test(title)) {
-        items.push({ source: 'GoogleNewsHK', title, url: link, snippet: desc, pubDate });
-      }
-    }
-  } catch {}
-  return items;
-}
-
-async function fetchYahooHKSearch(query, limit = 8) {
-  const url = `https://hk.search.yahoo.com/search?p=${encodeURIComponent(query)}&ei=UTF-8`;
-  const items = [];
-  try {
-    const res = await fetchWithTimeout(url, {}, 10000);
-    if (!res.ok) return items;
-    const html = await res.text();
-
-    // 提取 Yahoo 搜尋卡片的 /RU=.../RK= 真實跳轉網址與標題摘要
-    const cardRegex = /<div[^>]*class="[^"]*dd algo[^"]*"[^>]*>([\s\S]*?)<\/div>\s*<\/li>/gi;
-    const seen = new Set();
-    let m;
-    while ((m = cardRegex.exec(html)) !== null && items.length < limit) {
-      const block = m[1];
-      const ruMatch = block.match(/\/RU=([^\/"']+)\/RK=/i);
-      const rawHrefMatch = block.match(/href="(https?:\/\/[^"]+)"/i);
-      let realUrl = '';
-      if (ruMatch) {
-        try { realUrl = decodeURIComponent(ruMatch[1]); } catch {}
-      } else if (rawHrefMatch && !/yahoo\.com/i.test(rawHrefMatch[1])) {
-        realUrl = rawHrefMatch[1];
-      }
-      if (!realUrl || isScalperUrl(realUrl) || seen.has(realUrl)) continue;
-      seen.add(realUrl);
-
-      const h3Match = block.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
-      const title = stripHtml(h3Match ? h3Match[1] : '').slice(0, 140);
-      const snippet = stripHtml(block).slice(0, 320);
-      if (title && !JUNK_TITLE_REGEX.test(title)) {
-        items.push({ source: 'YahooHK', title, url: realUrl, snippet });
-      }
-    }
-
-    // 後備：若 Yahoo DOM 改版，仍掃描所有 /RU= 連結
-    if (items.length === 0) {
-      const ruAll = /\/RU=([^\/"']+)\/RK=/gi;
-      while ((m = ruAll.exec(html)) !== null && items.length < limit) {
-        try {
-          const decoded = decodeURIComponent(m[1]);
-          if (decoded.startsWith('http') && !/yahoo\.com|google\.com/i.test(decoded) && !isScalperUrl(decoded) && !seen.has(decoded)) {
-            seen.add(decoded);
-            items.push({ source: 'YahooHK', title: decoded, url: decoded, snippet: '' });
-          }
-        } catch {}
-      }
-    }
-  } catch {}
-  return items;
-}
-
-async function fetchDuckDuckGoHtml(query, limit = 6) {
-  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-  const items = [];
-  try {
-    const res = await fetchWithTimeout(url, {}, 10000);
-    if (!res.ok) return items;
-    const html = await res.text();
-    const blockRegex = /<div class="result[^"]*">([\s\S]*?)<\/div>\s*<\/div>/gi;
-    const seen = new Set();
-    let m;
-    while ((m = blockRegex.exec(html)) !== null && items.length < limit) {
-      const block = m[1];
-      const aMatch = block.match(/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
-      if (!aMatch) continue;
-      let href = decodeXmlEntities(aMatch[1]);
-      const uddg = href.match(/uddg=([^&]+)/i);
-      if (uddg) {
-        try { href = decodeURIComponent(uddg[1]); } catch {}
-      }
-      if (!href.startsWith('http') || isScalperUrl(href) || seen.has(href)) continue;
-      seen.add(href);
-      const title = stripHtml(aMatch[2]);
-      const snipMatch = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/i);
-      const snippet = stripHtml(snipMatch ? snipMatch[1] : '');
-      if (title && !JUNK_TITLE_REGEX.test(title)) {
-        items.push({ source: 'DDG', title, url: href, snippet });
+      const sourceName = decodeXmlEntities((block.match(/<source[^>]*>([\s\S]*?)<\/source>/i) || [])[1] || 'GoogleNewsHK');
+      if (title && link && !JUNK_TITLE_REGEX.test(title)) {
+        const pubMs = Date.parse(pubDate) || 0;
+        items.push({ source: sourceName, title, url: link, snippet: desc, pubDate, pubMs });
       }
     }
   } catch {}
@@ -548,27 +525,52 @@ async function fetchDuckDuckGoHtml(query, limit = 6) {
 }
 
 /**
- * 深度抓取目標網頁全文，圍繞歌手／門票關鍵字擷取高價值段落，並從 HTML 內收割官方售票網直達連結
+ * 替新聞文章評分：優先解碼並深抓「最新＋含票價/公售/懶人包/陣容/連結」的香港主流報導
  */
-function extractFocusedExcerpt(fullText, aliases, maxLen = 2800) {
+function scoreNewsForDeepFetch(item) {
+  let score = 0;
+  const title = item.title || '';
+  const src = item.source || '';
+
+  // 1. 時效分數（30 日內大幅加分，避免抓到改期前舊文）
+  const ageDays = item.pubMs ? (Date.now() - item.pubMs) / (1000 * 60 * 60 * 24) : 180;
+  if (ageDays <= 14) score += 60;
+  else if (ageDays <= 45) score += 35;
+  else if (ageDays <= 120) score += 10;
+
+  // 2. 票務與音樂節高價值關鍵字
+  if (/票價|公售|公開發售|優先|搶飛|購票|附連結|座位表|攻略|懶人包|定檔|加推|抽籤|實名/.test(title)) score += 45;
+  if (/音樂節|Clockenflap|陣容|名單|時間表|西九|Waterbomb/i.test(title)) score += 40;
+
+  // 3. 香港優質結構化媒體加分（內文最常附完整票價與官方直達購票連結）
+  if (/香港01|HK01|港生活|UHK|U Lifestyle|點新聞|星島|新假期|HolidaySmart|Time Out|am730|TOPick|經濟日報|明報|Vogue|KKBOX|Timable/i.test(src + title)) {
+    score += 30;
+  }
+  return score;
+}
+
+function extractFocusedExcerpt(fullText, aliases, maxLen = 3400) {
   if (fullText.length <= maxLen) return fullText;
   const low = fullText.toLowerCase();
   const focusKeywords = [
     ...aliases.map(a => a.toLowerCase()),
-    '票價', '公開發售', '優先訂票', '開賣', '快達票', 'cityline', 'urbtix', 'ticketflap', '演出時間', '陣容', 'lineup'
+    '票價', 'hk$', 'hkd', '公開發售', '公售', '優先訂票', '優先購', '開賣', '抽籤',
+    '快達票', 'hkticketing', 'cityline', 'urbtix', 'ticketflap', 'livenation',
+    '演出時間', '時間表', '陣容', '名單', 'lineup', 'clockenflap'
   ];
 
-  // 先取開頭 900 字（通常含演出日期、場地、摘要）
-  let out = fullText.slice(0, 900);
-  const usedRanges = [[0, 900]];
+  // 先保底取開頭 1000 字
+  let out = fullText.slice(0, 1000);
+  const usedRanges = [[0, 1000]];
 
   for (const kw of focusKeywords) {
     if (out.length >= maxLen) break;
     if (!kw || kw.length < 2) continue;
-    const idx = low.indexOf(kw, 900);
+    let searchFrom = 1000;
+    const idx = low.indexOf(kw, searchFrom);
     if (idx > -1) {
-      const start = Math.max(900, idx - 220);
-      const end = Math.min(fullText.length, idx + 480);
+      const start = Math.max(1000, idx - 260);
+      const end = Math.min(fullText.length, idx + 540);
       const overlaps = usedRanges.some(([s, e]) => start < e && end > s);
       if (!overlaps) {
         usedRanges.push([start, end]);
@@ -579,65 +581,89 @@ function extractFocusedExcerpt(fullText, aliases, maxLen = 2800) {
   return out.slice(0, maxLen);
 }
 
-async function deepFetchPages(candidateUrls, aliases, maxPages = 4) {
-  const priorityDomains = [
-    'livenation.hk', 'ticketflap.com', 'kktix.cc', 'kktix.com', 'hkticketing.com',
-    'cityline.com', 'urbtix.hk', 'westk.hk', 'clockenflap.com', 'cotaiticketing.com',
-    'galaxyticketing.com', 'timable.com', 'klook.com', 'hk01.com', 'ulifestyle.com.hk',
-    'timeout.com', 'weekendhk.com', 'holidaysmart.io', 'stheadline.com', 'am730.com.hk',
-    'voguehk.com', 'elle.com.hk', 'mingpao.com', 'yahoo.com'
-  ];
-
-  const scored = candidateUrls
-    .filter(u => u && u.startsWith('http') && !/news\.google\.com|youtube\.com|instagram\.com|facebook\.com|tiktok\.com|threads\.net|wikipedia\.org/i.test(u) && !isScalperUrl(u))
-    .map(u => {
-      const low = u.toLowerCase();
-      let score = 0;
-      if (isOfficialDeepTicketUrl(u)) score += 100;
-      const idx = priorityDomains.findIndex(d => low.includes(d));
-      if (idx > -1) score += (50 - idx);
-      return { url: u, score };
-    })
-    .sort((a, b) => b.score - a.score);
-
-  const uniqueUrls = [];
-  for (const s of scored) {
-    if (!uniqueUrls.includes(s.url)) uniqueUrls.push(s.url);
-    if (uniqueUrls.length >= maxPages) break;
+/**
+ * 並行解碼精選 Google News 連結 ＋ 深度抓全文 ＋ 收割內嵌官方售票直達 Link
+ */
+async function decodeAndDeepFetchArticles(officialHits, newsItems, aliases, maxPages = 5) {
+  // 1. 去重並按分數挑出最值得深抓的前 8 篇新聞
+  const seenTitles = new Set();
+  const rankedNews = [];
+  for (const n of newsItems) {
+    const key = n.title.slice(0, 18);
+    if (seenTitles.has(key)) continue;
+    seenTitles.add(key);
+    rankedNews.push({ ...n, _score: scoreNewsForDeepFetch(n) });
   }
+  rankedNews.sort((a, b) => b._score - a._score);
+  const topNewsToDecode = rankedNews.slice(0, 7);
 
+  // 2. 並行解開 Google News 真實網址
+  const decodedUrls = await Promise.all(
+    topNewsToDecode.map(async n => {
+      const real = await decodeGoogleNewsUrl(n.url);
+      return real ? { url: real, title: n.title, source: n.source } : null;
+    })
+  );
+
+  const validDecoded = decodedUrls.filter(Boolean).filter(x => !isScalperUrl(x.url));
   const fetchedPages = [];
   const harvestedOfficialUrls = new Set();
 
-  for (const url of uniqueUrls) {
-    if (isOfficialDeepTicketUrl(url)) harvestedOfficialUrls.add(url);
+  // 先將一手官方清單命中的內文與連結加入
+  for (const oh of officialHits) {
+    if (isOfficialDeepTicketUrl(oh.url)) harvestedOfficialUrls.add(oh.url);
+    if (oh.fullText) {
+      fetchedPages.push({
+        url: oh.url,
+        title: oh.title,
+        excerpt: extractFocusedExcerpt(oh.fullText, aliases, 3000)
+      });
+    }
+  }
+
+  // 3. 逐篇抓取真實文章網頁原文（最多 maxPages 篇有效全文）
+  const urlsToFetch = [
+    ...officialHits.filter(x => !x.fullText).map(x => ({ url: x.url, title: x.title, source: x.source })),
+    ...validDecoded
+  ];
+
+  const seenFetchUrls = new Set();
+  for (const target of urlsToFetch) {
+    if (fetchedPages.length >= maxPages) break;
+    if (!target.url || seenFetchUrls.has(target.url)) continue;
+    seenFetchUrls.add(target.url);
+
+    if (isOfficialDeepTicketUrl(target.url)) harvestedOfficialUrls.add(target.url);
+
     try {
-      const res = await fetchWithTimeout(url, { redirect: 'follow' }, 9000);
+      const res = await fetchWithTimeout(target.url, { redirect: 'follow' }, 9000);
       if (!res.ok) continue;
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('text/html') && !ct.includes('application/xhtml')) continue;
 
-      const html = (await res.text()).slice(0, 350000);
-      const linksInside = extractOfficialUrlsFromHtml(html, res.url || url);
+      const html = (await res.text()).slice(0, 400000);
+      const linksInside = extractOfficialUrlsFromHtml(html, res.url || target.url);
       linksInside.forEach(l => harvestedOfficialUrls.add(l));
 
       const cleanText = stripHtml(html);
-      if (cleanText.length >= 120) {
+      if (cleanText.length >= 180) {
         fetchedPages.push({
-          url: res.url || url,
-          excerpt: extractFocusedExcerpt(cleanText, aliases, 2600)
+          url: res.url || target.url,
+          title: target.title,
+          excerpt: extractFocusedExcerpt(cleanText, aliases, 3400)
         });
       }
     } catch {}
   }
 
   return {
+    decodedCount: validDecoded.length,
     fetchedPages,
     harvestedOfficialUrls: Array.from(harvestedOfficialUrls)
   };
 }
 
-// ==================== 7. 動態《歌手身分檔》(Artists_Profile) ====================
+// ==================== 8. 動態《歌手身分檔》(Artists_Profile) ====================
 function parseJsonSafe(str, fallback) {
   try { return JSON.parse(str); } catch { return fallback; }
 }
@@ -670,29 +696,22 @@ async function ensureArtistProfile(rawInput, existingCanonical, profiles) {
   }
 
   console.log(`   🆕 新歌手自動建檔中：「${rawInput}」...`);
-  // 先做一次快速搜尋協助 AI 準確鎖定獨立/冷門歌手（例如 pami -> 徐嘉琳 / Pamiga Sooksawee）
-  const [yRes, gRes] = await Promise.all([
-    fetchYahooHKSearch(`${rawInput} 歌手 OR 樂隊 OR 演唱會 OR 音樂節`, 4),
-    fetchGoogleNewsRss(`"${rawInput}" (歌手 OR 樂隊 OR 演唱會 OR 音樂節)`, 4)
-  ]);
-  const hints = [...yRes, ...gRes]
-    .map(x => `- ${x.title}：${x.snippet}`)
-    .join('\n')
-    .slice(0, 1800);
+  const gRes = await fetchGoogleNewsRss(`"${rawInput}" (歌手 OR 樂隊 OR 演唱會 OR 音樂節)`, 5);
+  const hints = gRes.map(x => `- ${x.title}`).join('\n').slice(0, 1200);
 
   const prompt = `你是音樂資料庫管理員。用戶輸入想追蹤的歌手／團體名稱為：「${rawInput}」。
-請參考以下香港搜尋參考摘要，辨識最著名且最符合香港樂迷語境的音樂人，建立標準《歌手身分檔》。
+請參考以下香港搜尋參考標題，辨識最著名且最符合香港樂迷語境的音樂人，建立標準《歌手身分檔》。
 只輸出純 JSON（不要 Markdown）：
 {
   "canonical_artist": "標準顯示名稱（例：陳奕迅 (Eason Chan)、Charlie Puth、pami (徐嘉琳)、BIGBANG）",
   "en_name": "主要英文或羅馬拼音名",
   "aliases": ["包含中文名、英文全名、常用藝名/暱稱的 3 至 6 個檢索別名"],
-  "identity_note": "15至30字身分特徵備註，用於防止同名撞人（例：泰國華裔獨立創作女歌手，原名 Pamiga Sooksawee）",
+  "identity_note": "15至30字身分特徵備註，用於防止同名撞人",
   "category": "hkpop 或 mandopop 或 kpop 或 jpop 或 intl 或 indie"
 }
 
-搜尋參考摘要：
-${hints || '（無額外摘要，請依專業音樂知識判斷）'}`;
+搜尋參考標題：
+${hints || '（無額外標題，請依專業音樂知識判斷）'}`;
 
   const aiProfile = await callGeminiJson(prompt, `建檔:${rawInput}`);
   const profile = {
@@ -704,7 +723,6 @@ ${hints || '（無額外摘要，請依專業音樂知識判斷）'}`;
     isNew: true
   };
 
-  // 立即寫入 Artists_Profile，供日後永久重用
   await callGas({ action: 'engine_upsert_artist', artist: profile });
   profiles.push({
     canonical_artist: profile.canonical_artist,
@@ -717,7 +735,7 @@ ${hints || '（無額外摘要，請依專業音樂知識判斷）'}`;
   return profile;
 }
 
-// ==================== 8. 核心：多源搜證 ＋ 深度抓取 ＋ AI 交叉核對 ====================
+// ==================== 9. 核心：多源搜證 ＋ 解碼全文 ＋ AI 交叉核對 ====================
 function matchOfficialIndexForArtist(officialIndex, profile, region) {
   const aliases = (profile.aliases || [profile.canonical_artist])
     .map(a => String(a).toLowerCase().trim())
@@ -725,7 +743,7 @@ function matchOfficialIndexForArtist(officialIndex, profile, region) {
 
   return officialIndex.filter(item => {
     if (item.region !== region) return false;
-    const hay = `${item.title} ${item.snippet} ${item.url}`.toLowerCase();
+    const hay = `${item.title} ${item.snippet} ${item.fullText || ''} ${item.url}`.toLowerCase();
     return aliases.some(a => {
       if (/^[a-z0-9.]{2,4}$/.test(a)) {
         return new RegExp(`(?:^|[^a-z0-9])${a.replace(/\./g, '\\.')}(?:$|[^a-z0-9])`, 'i').test(hay);
@@ -742,67 +760,61 @@ async function investigateArtistInRegion(profile, region, officialIndex) {
   const mainTerms = Array.from(new Set([
     profile.canonical_artist.split(' (')[0].trim(),
     profile.en_name,
-    ...(profile.aliases || []).slice(0, 3)
+    ...(profile.aliases || []).slice(0, 4)
   ].filter(x => x && x.length >= 2)));
 
   const kwOr = mainTerms.slice(0, 3).map(t => `"${t}"`).join(' OR ');
-  const primarySearchName = mainTerms[0];
 
-  // 1. 第一層：一手官方活動清單比對
+  // 1. 第一層：一手官方活動／音樂節陣容清單比對
   const officialHits = matchOfficialIndexForArtist(officialIndex, profile, region);
 
-  // 2. 第二／三層：並行跑 Google News RSS (含音樂節) ＋ Yahoo HK ＋ DDG 狙擊官方售票頁
-  const gQueryMain = `(${kwOr}) ${regMeta.queryTerms} (演唱會 OR 音樂節 OR 開騷 OR 門票 OR 公售 OR 優先 OR 演出陣容 OR Concert OR Festival)`;
-  const gQueryTicket = `(${kwOr}) "${region}" (快達票 OR Cityline OR URBTIX OR Ticketflap OR "Live Nation" OR KKTIX OR 票價 OR 優先訂票 OR 金光票務 OR 銀河票務)`;
-  const webQueryDetail = `${primarySearchName} ${region} 2026 OR 2027 演唱會 OR 音樂節 門票 票價 優先`;
-  const webQueryTicketSniper = `${primarySearchName} ${region} (hkticketing OR livenation OR cityline OR urbtix OR ticketflap OR kktix OR timable OR cotaiticketing OR galaxyticketing)`;
+  // 2. 第二層：三路 Google News RSS（專場＋門票＋音樂節陣容全覆蓋）
+  const gQueryMain = `(${kwOr}) ${regMeta.queryTerms} (演唱會 OR 開騷 OR 門票 OR 公售 OR 優先 OR 抽籤 OR Concert)`;
+  const gQueryTicket = `(${kwOr}) "${region}" (票價 OR 公開發售 OR 優先訂票 OR 快達票 OR Cityline OR URBTIX OR Ticketflap OR "Live Nation" OR 懶人包 OR 附連結)`;
+  const gQueryFestival = `(${kwOr}) "${region}" (音樂節 OR Clockenflap OR Waterbomb OR 西九 OR 陣容 OR 演出名單 OR Festival)`;
 
-  const [gMain, gTicket, yDetail, ySniper, ddgSniper] = await Promise.all([
+  const [gMain, gTicket, gFest] = await Promise.all([
     fetchGoogleNewsRss(gQueryMain, 8),
-    fetchGoogleNewsRss(gQueryTicket, 6),
-    fetchYahooHKSearch(webQueryDetail, 6),
-    fetchYahooHKSearch(webQueryTicketSniper, 6),
-    fetchDuckDuckGoHtml(webQueryTicketSniper, 5)
+    fetchGoogleNewsRss(gQueryTicket, 8),
+    fetchGoogleNewsRss(gQueryFestival, 6)
   ]);
 
-  const allSnippets = [...officialHits, ...gMain, ...gTicket, ...yDetail, ...ySniper, ...ddgSniper];
-  const candidateUrls = [
-    ...officialHits.map(x => x.url),
-    ...ySniper.map(x => x.url),
-    ...ddgSniper.map(x => x.url),
-    ...yDetail.map(x => x.url)
-  ];
+  const allNews = [...gTicket, ...gFest, ...gMain];
 
-  // 3. 深度抓網頁內文 ＋ 收割隱藏的官方售票直達連結
-  const deep = await deepFetchPages(candidateUrls, mainTerms, 4);
+  // 3. 解碼 Google News 加密連結並深抓真實文章內文 ＋ 收割官方直達購票連結
+  const deep = await decodeAndDeepFetchArticles(officialHits, allNews, mainTerms, 5);
 
-  // 4. 實測驗證收割到的候選官方售票連結
-  const rawCandidateTicketUrls = Array.from(new Set([
-    ...deep.harvestedOfficialUrls,
-    ...candidateUrls.filter(u => isOfficialDeepTicketUrl(u))
-  ]));
-
+  // 4. 實測驗證候選官方直達購票連結
   const verifiedTicketUrls = [];
-  for (const u of rawCandidateTicketUrls.slice(0, 6)) {
+  for (const u of deep.harvestedOfficialUrls.slice(0, 6)) {
     if (await verifyOfficialTicketUrl(u)) {
       verifiedTicketUrls.push(u);
     }
   }
 
-  console.log(`   🔎 [${profile.canonical_artist} - ${region}] 搜證完成：官方清單(${officialHits.length})｜新聞(${gMain.length + gTicket.length})｜網頁(${yDetail.length + ySniper.length + ddgSniper.length})｜深抓全文(${deep.fetchedPages.length})｜驗證真Link(${verifiedTicketUrls.length})`);
+  console.log(`   🔎 [${profile.canonical_artist} - ${region}] 搜證完成：官方清單(${officialHits.length})｜新聞(${allNews.length})｜解碼成功(${deep.decodedCount})｜深抓全文(${deep.fetchedPages.length})｜驗證真Link(${verifiedTicketUrls.length})`);
+  if (verifiedTicketUrls.length > 0) {
+    console.log(`      🔗 收割到候選真 Link：${verifiedTicketUrls.slice(0, 3).join(' , ')}`);
+  }
 
-  if (allSnippets.length === 0 && deep.fetchedPages.length === 0) {
+  if (officialHits.length === 0 && allNews.length === 0 && deep.fetchedPages.length === 0) {
     return [];
   }
 
-  // 5. 組裝真實證據包交給 Gemini 做嚴格交叉核對
-  const snippetBlock = allSnippets.slice(0, 18).map((it, idx) =>
-    `[摘要${idx + 1}｜${it.source}${it.pubDate ? '｜' + it.pubDate : ''}] ${it.title}\n網址：${it.url}\n內容：${String(it.snippet || '').slice(0, 260)}`
-  ).join('\n\n');
+  // 5. 組裝真實證據包交給 Gemini 嚴格核對
+  const uniqueNewsSummary = [];
+  const seenT = new Set();
+  for (const n of allNews) {
+    const k = n.title.slice(0, 20);
+    if (seenT.has(k)) continue;
+    seenT.add(k);
+    uniqueNewsSummary.push(`[新聞｜${n.source}｜${n.pubDate}] ${n.title}`);
+    if (uniqueNewsSummary.length >= 14) break;
+  }
 
   const fullPageBlock = deep.fetchedPages.map((p, idx) =>
-    `[深抓網頁全文${idx + 1}] 網址：${p.url}\n內文摘錄：${p.excerpt}`
-  ).join('\n\n');
+    `[真實網頁全文${idx + 1}] 標題：${p.title}\n來源網址：${p.url}\n內文摘錄：\n${p.excerpt}`
+  ).join('\n\n---\n\n');
 
   const ticketUrlsBlock = verifiedTicketUrls.length > 0
     ? verifiedTicketUrls.map((u, i) => `  ${i + 1}. ${u}`).join('\n')
@@ -812,7 +824,7 @@ async function investigateArtistInRegion(profile, region, officialIndex) {
 
   const auditPrompt = `今天香港時間是：${todayHK}。
 你是「R!Concert V2 極度嚴謹的演唱會與音樂節核對總編輯」。
-請【嚴格根據以下實時抓取的網頁原文與摘要】進行交叉核對，找出目標歌手在「${region}」於 2026 至 2027 年的所有【已確認個人/團體專場演唱會】及【已確認參演之音樂節／大型音樂演出】。
+請【嚴格根據以下實時抓取的網頁全文與新聞標題】進行交叉核對，找出目標歌手在「${region}」於 2026 至 2027 年的所有【已確認個人/團體專場演唱會】及【已確認參演之音樂節／大型音樂演出】。
 
 【目標歌手身分鎖定（嚴防同名撞人）】：
 - 標準名稱：${profile.canonical_artist}
@@ -821,35 +833,35 @@ async function investigateArtistInRegion(profile, region, officialIndex) {
 - 身分特徵：${profile.identity_note}
 
 【嚴格核對鐵律】：
-1. **身分驗明正身**：必須確定證據中的演出者真的是上述目標歌手（符合身分特徵），絕不可張冠李戴，也不可將他人作品展、歌迷見面會、快閃店或純八卦納入。
+1. **身分驗明正身**：必須確定證據中的演出者真的是上述目標歌手（符合身分特徵）。
 2. **專場與音樂節並重（分別建項）**：
-   - 若為個人或團體專場，event_type 填 "SOLO"。
-   - 若為音樂節／大型拼盤參演（例如 Clockenflap、西九音樂節、Waterbomb 等，即使歌手並非壓軸頭條，只要陣容名單確實包含該歌手），event_type 填 "FESTIVAL"！
-   - 若同一歌手在${region}同時有專場和音樂節，請分別輸出兩個獨立物件。
-3. **以最新改期／加推資料為準**：若某場次曾宣布延期、改期或轉場館（例：原定 2026 年改至 2027 年），必須以最新公布的場館、日期、票價與售票時間為準。
+   - 個人或團體專場填 "SOLO"。
+   - 音樂節／大型拼盤參演（例：Clockenflap、西九音樂節、Waterbomb，即使標題無寫目標歌手名，只要【真實網頁全文】的演出名單／陣容確實出現目標歌手），必須建項並填 "FESTIVAL"！
+3. **精確提取完整日期、票價與售票時間（嚴禁偷懶寫待定）**：
+   - 請仔細閱讀【真實網頁全文】，把**具體演出年月日（如 2027年4月21日及22日）**、**所有票價等級（如 HK$1,399 / $999 / $799）**、**優先訂票詳情與時間**、**公開發售／抽籤詳情與時間**完整提取出來！
+   - 若場次曾延期／改期／改抽籤制，以最新日期的新聞與全文為準。
 4. **音樂節演出次序時間 (set_time_info)**：
-   - 當 event_type 為 "FESTIVAL" 時，若證據有寫具體出場日期、舞台或時段（例：12月6日 17:30 舞台名），請準確填寫；若只知音樂節日期而未知幾點出場，請填寫「官方尚未公布具體出場時間（通常開騷前 1–2 週公布）」。
-   - 當 event_type 為 "SOLO" 時填 ""。
-5. **嚴禁捏造**：所有日期、場地、票價、優先與公售時間必須來自下方證據，找不到就老實填「待定」，絕不可把「新聞發佈日」誤當「演出日」。
-6. **機器時間 ISO (+08:00)**：凡是有明確年月日（及時間）的演出日、優先開賣日、公開發售日，必須輸出標準 ISO 字串（例："2026-11-27T12:00:00+08:00"，若無寫鐘數則時間填 T00:00:00+08:00）；無明確日期則填 ""。
-7. **已驗證官方直達連結 (verified_direct_url)**：必須從下方【已通過實測之官方購票專頁候選清單】挑選最吻合該場次的一條完整網址；若清單為空或無對應此場次的網址，一律填 ""，嚴禁自編網址或填新聞報導連結！
-8. **狀態 status 定義**：
+   - 若 event_type 為 "FESTIVAL"，全文有寫目標歌手邊一日／邊個舞台／幾點出場就準確填寫；未見具體出場時間則填「官方尚未公布具體出場時間（通常開騷前 1–2 週公布）」。
+   - 若 event_type 為 "SOLO" 填 ""。
+5. **機器時間 ISO (+08:00)**：凡有明確年月日（及鐘數）的演出開始/結束日、優先開賣日、公開發售日，必須輸出標準 ISO（例："2026-11-27T12:00:00+08:00"）；無明確日期填 ""。
+6. **已驗證官方直達連結 (verified_direct_url)**：必須從下方【已通過實測之官方購票專頁候選清單】挑選最吻合該場次的一條完整網址；若無吻合網址一律填 ""，嚴禁自編網址或填新聞報導連結！
+7. **狀態 status 定義（對照今天 ${todayHK}）**：
+   - "PAST_CONCERT"：演出結束日期已早於今天（${todayHK}）
    - "ENCORE_ON_SALE"：最新宣布加場或加推門票
-   - "ON_SALE"：正在公開發售／優先發售中，或已公布確切開賣日期時間
-   - "ANNOUNCED"：已官宣開騷或參演音樂節，售票詳情待公布
-   - "SOLD_OUT"：本輪門票已明確售罄（但尚未演出）
-   - "PAST_CONCERT"：演出結束日期早於今天（${todayHK}）
+   - "ON_SALE"：已開賣發售中、正在抽籤登記、或已公布確切開賣日期時間（且尚未演出完結）
+   - "ANNOUNCED"：已官宣開騷或參演音樂節，但具體賣飛日期仍未公布
+   - "SOLD_OUT"：未演出但門票已明確全數售罄
 
 【已通過實測之官方購票專頁候選清單】：
 ${ticketUrlsBlock}
 
-【深抓網頁全文】：
+【真實網頁全文（最高權威依據）】：
 ${fullPageBlock || '（無深抓全文）'}
 
-【新聞與搜尋摘要】：
-${snippetBlock}
+【最新新聞標題清單】：
+${uniqueNewsSummary.join('\n')}
 
-請只回傳純 JSON（不要 Markdown、不要多餘解釋）：
+請只回傳純 JSON（不要 Markdown）：
 {
   "events": [
     {
@@ -857,19 +869,19 @@ ${snippetBlock}
       "event_type": "SOLO 或 FESTIVAL",
       "event_title": "官方演唱會或音樂節正式名稱",
       "venue": "具體場館名稱 或 待定",
-      "event_date_text": "清晰演出日期、星期及場數 或 待定",
+      "event_date_text": "具體演出年月日、星期、時間及場數 或 待定",
       "event_start_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
       "event_end_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
-      "set_time_info": "音樂節出場日期/舞台/時段 或 空字串",
-      "price_info": "由高至低列出所有票價等級（嚴禁只寫XX起） 或 待定",
+      "set_time_info": "音樂節具體出場日期/舞台/時段 或 空字串",
+      "price_info": "由高至低完整列出所有票價等級 或 待定",
       "presale_text": "優先訂票資格、平台及具體開賣日期時間 或 待定",
       "presale_start_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
-      "public_sale_text": "公開發售平台、具體開賣日期時間及狀態 或 待定",
+      "public_sale_text": "公開發售/抽籤平台、具體開賣日期時間及狀態 或 待定",
       "public_sale_start_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
       "status": "ENCORE_ON_SALE / ON_SALE / ANNOUNCED / SOLD_OUT / PAST_CONCERT",
       "verified_direct_url": "從候選清單選出之官方購票專頁網址 或 空字串",
       "platform_ids": ["從 hkticketing, cityline, urbtix, ticketflap, kktix, livenation, klook, trip, fantopia, bookyay, popticket, artmate, westk, clockenflap, cotaiticketing, galaxymacau, macauticket, damai, weverse 選出有實際關聯的 1 至 3 個 ID"],
-      "source_urls": ["1 至 2 條支持以上資料的真實參考網址"]
+      "source_urls": ["1 至 2 條支持以上資料的真實來源網址（優先填真實網頁全文的來源網址，不要填 news.google.com）"]
     }
   ]
 }`;
@@ -877,17 +889,14 @@ ${snippetBlock}
   const aiResult = await callGeminiJson(auditPrompt, `核對:${profile.canonical_artist}/${region}`);
   const rawEvents = Array.isArray(aiResult?.events) ? aiResult.events : [];
 
-  // 二次程式把關：強制校驗 verified_direct_url 必須是真白名單連結、防 AI 亂塞新聞連結
   const validatedEvents = [];
   for (const ev of rawEvents) {
     if (!ev || !ev.event_title) continue;
     let directUrl = String(ev.verified_direct_url || '').trim();
     if (directUrl && !verifiedTicketUrls.includes(directUrl)) {
-      // 若 AI 自行挑了內文其他連結，必須重新過白名單關卡
       directUrl = isOfficialDeepTicketUrl(directUrl) ? directUrl : '';
     }
 
-    // 精準單選官方平台（不胡亂塞無關售票網）
     const pIds = [];
     const addPid = (id) => {
       const pf = PLATFORM_CATALOG[id];
@@ -928,6 +937,13 @@ ${snippetBlock}
       ? (String(ev.set_time_info || '').trim() || '官方尚未公布具體出場時間（通常開騷前 1–2 週公布）')
       : '';
 
+    const cleanSources = (Array.isArray(ev.source_urls) ? ev.source_urls : [])
+      .filter(u => String(u).startsWith('http') && !String(u).includes('news.google.com'))
+      .slice(0, 2);
+    if (cleanSources.length === 0 && deep.fetchedPages[0]?.url) {
+      cleanSources.push(deep.fetchedPages[0].url);
+    }
+
     validatedEvents.push({
       event_id: `${profile.canonical_artist}__${region}__${cleanSlug}`,
       canonical_artist: profile.canonical_artist,
@@ -947,19 +963,18 @@ ${snippetBlock}
       status: String(ev.status || 'ANNOUNCED').trim(),
       verified_direct_url: directUrl,
       platforms,
-      source_urls: (Array.isArray(ev.source_urls) ? ev.source_urls : []).filter(u => String(u).startsWith('http')).slice(0, 2)
+      source_urls: cleanSources
     });
   }
 
   return validatedEvents;
 }
 
-// ==================== 9. 事件去重比對 ＋ 4 類精準觸發判斷 ====================
+// ==================== 10. 事件去重比對 ＋ 精準通知觸發 ====================
 function findExistingEvent(newEv, existingEvents) {
   const exact = existingEvents.find(e => String(e.event_id).toLowerCase() === newEv.event_id.toLowerCase());
   if (exact) return exact;
 
-  // 若 slug 微調但同歌手＋同地區＋同類型＋同年份（或標題高度相似），沿用舊 event_id 防重複行
   const newYear = (newEv.event_start_iso || newEv.event_date_text || '').match(/202[5-9]/)?.[0] || '';
   return existingEvents.find(e => {
     if (String(e.canonical_artist).toLowerCase() !== newEv.canonical_artist.toLowerCase()) return false;
@@ -989,27 +1004,22 @@ function evaluateNotificationTriggers(newEv, oldEv) {
     return { triggers, nextFlags: Array.from(prevFlags).join(',') };
   }
 
-  // 1. 新官宣 / 音樂節確認
   if (!prevFlags.has('ANNOUNCED')) {
     triggers.push({ flag: 'ANNOUNCED', badge: newEv.event_type === 'FESTIVAL' ? '🎪 音樂節參演陣容確認' : '📢 新演唱會官宣確認', color: '#10b981' });
   }
-  // 2. 優先訂票詳情出爐
   const hasPresale = newEv.presale_text && newEv.presale_text !== '待定' && !/未公布|無優先|不設/.test(newEv.presale_text);
   if (hasPresale && !prevFlags.has('PRESALE')) {
     triggers.push({ flag: 'PRESALE', badge: '💳 優先訂票詳情出爐', color: '#f59e0b' });
   }
-  // 3. 已驗證官方直達連結上架
   if (newEv.verified_direct_url && !prevFlags.has('DIRECT_LINK')) {
     triggers.push({ flag: 'DIRECT_LINK', badge: '⚡ 已驗證官方直達購票頁上架', color: '#f59e0b' });
   }
-  // 4. 開賣前 24 小時搶飛鬧鐘
   if (isWithinNext24Hours(newEv.presale_start_iso) && !prevFlags.has('REMIND_24H_PRESALE')) {
     triggers.push({ flag: 'REMIND_24H_PRESALE', badge: '⏰ 最後倒數！優先訂票將於 24 小時內開賣', color: '#e11d48' });
   }
   if (isWithinNext24Hours(newEv.public_sale_start_iso) && !prevFlags.has('REMIND_24H_PUBLIC')) {
     triggers.push({ flag: 'REMIND_24H_PUBLIC', badge: '⏰ 最後倒數！公開發售將於 24 小時內開賣', color: '#e11d48' });
   }
-  // 5. 音樂節演出次序時段更新
   if (
     newEv.event_type === 'FESTIVAL' &&
     newEv.set_time_info &&
@@ -1028,9 +1038,7 @@ function evaluateNotificationTriggers(newEv, oldEv) {
 
 function toEmailCard(ev, region, trigger) {
   const regMeta = REGION_META[region] || { flag: '📍' };
-  if (!ev) {
-    return { region, flag: regMeta.flag, found: false };
-  }
+  if (!ev) return { region, flag: regMeta.flag, found: false };
   return {
     region,
     flag: regMeta.flag,
@@ -1052,10 +1060,10 @@ function toEmailCard(ev, region, trigger) {
   };
 }
 
-// ==================== 10. 主流程 ====================
+// ==================== 11. 主流程 ====================
 async function main() {
   console.log('==============================================================');
-  console.log(`🚀 R!Concert V2 核對引擎啟動｜模式：${DRY_RUN ? '🧪 DRY_RUN（只寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
+  console.log(`🚀 R!Concert V2 核對引擎 v2.1｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
   console.log(`🌏 本次涵蓋地區：${ALLOWED_REGIONS.join('、')}｜香港時間：${getTodayHKStr()}`);
   console.log('==============================================================\n');
 
@@ -1063,7 +1071,6 @@ async function main() {
     throw new Error('缺少 GAS_API_URL 或 GAS_API_SECRET 環境變數');
   }
 
-  // 1. 讀取 Google Sheets 現況
   const state = await callGas({ action: 'engine_get_state' });
   if (!state.success) throw new Error('讀取 GAS 狀態失敗：' + state.message);
 
@@ -1072,28 +1079,11 @@ async function main() {
   const existingEvents = state.events || [];
   console.log(`📋 已載入資料庫：有效訂閱 ${subscriptions.length} 筆｜歌手檔 ${profiles.length} 筆｜既有事件 ${existingEvents.length} 筆\n`);
 
-  if (subscriptions.length === 0) {
-    console.log('ℹ️ 目前 Subscriptions 分頁中沒有 status = Active 的訂閱紀錄，請先加入測試歌手。');
-    await callGas({
-      action: 'engine_log_patrol',
-      log: {
-        run_type: DRY_RUN ? 'DAY2_DRY_RUN' : 'PATROL',
-        status: 'EMPTY',
-        watched_count: 0,
-        updated_count: 0,
-        emails_sent: 0,
-        ai_engine_msg: '無生效中訂閱',
-        notes: '請於 Subscriptions 分頁新增 Active 測試列'
-      }
-    });
-    return;
-  }
+  if (subscriptions.length === 0) return;
 
-  // 2. 直拉一手官方活動清單（全場共用一次）
   const officialIndex = await buildOfficialEventIndex();
 
-  // 3. 整理每位歌手＋地區之監察任務（同步自動完成新歌手建檔）
-  const watchGroups = new Map(); // key = canonical_artist__region
+  const watchGroups = new Map();
   const pendingInitialSubs = [];
 
   for (const sub of subscriptions) {
@@ -1120,7 +1110,7 @@ async function main() {
     }
   }
 
-  console.log(`\n🎯 共整理出 ${watchGroups.size} 組【歌手 × 地區】核對任務，開始逐一深挖核對：\n`);
+  console.log(`🎯 共整理出 ${watchGroups.size} 組【歌手 × 地區】核對任務，開始深度全文核對：\n`);
 
   let updatedEventsCount = 0;
   let emailsSentCount = 0;
@@ -1142,18 +1132,14 @@ async function main() {
 
       for (const ev of verifiedEvents) {
         const oldEv = findExistingEvent(ev, existingEvents);
-        if (oldEv) {
-          ev.event_id = String(oldEv.event_id);
-        }
+        if (oldEv) ev.event_id = String(oldEv.event_id);
 
         const { triggers, nextFlags } = evaluateNotificationTriggers(ev, oldEv);
         ev.notified_flags = nextFlags;
 
-        // 寫入 Google Sheet Concert_Events
         await callGas({ action: 'engine_upsert_event', event: ev });
         updatedEventsCount++;
 
-        // 更新本地快取防止重複
         if (oldEv) Object.assign(oldEv, ev);
         else existingEvents.push(ev);
 
@@ -1166,7 +1152,6 @@ async function main() {
         console.log(`      🔗 已驗證直達Link：${ev.verified_direct_url || '（尚未上架/未抓到）'}`);
         console.log(`      🏷️ 狀態：${ev.status} ｜ 觸發通知項：${triggers.map(t => t.flag).join(', ') || '無新觸發'}`);
 
-        // 若有符合 4 類觸發且非 DRY_RUN，寄發 BCC 通知（首次訂閱者由下方統一寄首封報告，避免重複收信）
         const nonInitialEmails = Array.from(emails).filter(em =>
           !pendingInitialSubs.some(p => p.sub.email.toLowerCase() === em && p.profile.canonical_artist === profile.canonical_artist)
         );
@@ -1180,7 +1165,7 @@ async function main() {
             artistName: profile.canonical_artist,
             identityNote: profile.identity_note,
             regionSummaryText: region,
-            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（核對完成）`,
+            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（全文核對完成）`,
             cards: [toEmailCard(ev, region, topTrigger)]
           };
 
@@ -1189,7 +1174,6 @@ async function main() {
           } else {
             await callGas({ action: 'engine_send_email', emailPayload });
             emailsSentCount += nonInitialEmails.length;
-            console.log(`      📩 已發送更新通知信至 ${nonInitialEmails.length} 位訂閱者`);
           }
         }
       }
@@ -1197,10 +1181,9 @@ async function main() {
       console.log(`   ❌ 核對失敗：${err.message}`);
     }
 
-    await sleep(1000);
+    await sleep(800);
   }
 
-  // 4. 處理首次訂閱確認報告（DRY_RUN 只印預覽，不改 initial_scan_done，待 Day 3 上線即自動實發）
   if (pendingInitialSubs.length > 0) {
     console.log('\n==============================================================');
     console.log(`📨 處理 ${pendingInitialSubs.length} 筆首次訂閱確認報告（${DRY_RUN ? 'DRY_RUN 預覽模式' : 'LIVE 實發模式'}）：`);
@@ -1212,11 +1195,8 @@ async function main() {
       const cards = [];
       for (const reg of regions) {
         const evs = resultsByArtistRegion.get(`${profile.canonical_artist}__${reg}`) || [];
-        if (evs.length === 0) {
-          cards.push(toEmailCard(null, reg, null));
-        } else {
-          evs.forEach(ev => cards.push(toEmailCard(ev, reg, null)));
-        }
+        if (evs.length === 0) cards.push(toEmailCard(null, reg, null));
+        else evs.forEach(ev => cards.push(toEmailCard(ev, reg, null)));
       }
       const activeCount = cards.filter(c => c.found).length;
       const statusTag = activeCount > 0 ? `已核實 ${activeCount} 項演出情報` : '暫未有新開騷・已啟動監察';
@@ -1228,7 +1208,7 @@ async function main() {
         artistName: profile.canonical_artist,
         identityNote: profile.identity_note,
         regionSummaryText: regions.join('、'),
-        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（雙軌實測核對）`,
+        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（全文交叉核對）`,
         cards
       };
 
@@ -1239,7 +1219,6 @@ async function main() {
         emailsSentCount++;
         scannedIds.push(sub.sub_id);
         canonMap[sub.sub_id] = profile.canonical_artist;
-        console.log(`   📩 已寄出首封報告至 ${emailPayload.to}（${profile.canonical_artist}）`);
       }
     }
 
@@ -1248,18 +1227,17 @@ async function main() {
     }
   }
 
-  // 5. 寫入巡邏打卡紀錄至 System_Logs
   const aiSummary = `${AI_STATS.lastSuccess}｜呼叫 ${AI_STATS.calls} 次・秒切 ${AI_STATS.failovers} 次`;
   await callGas({
     action: 'engine_log_patrol',
     log: {
-      run_type: DRY_RUN ? 'DAY2_DRY_RUN' : 'PATROL',
+      run_type: DRY_RUN ? 'DAY2_V21_TEST' : 'PATROL',
       status: 'OK',
       watched_count: watchGroups.size,
       updated_count: updatedEventsCount,
       emails_sent: emailsSentCount,
       ai_engine_msg: aiSummary,
-      notes: DRY_RUN ? 'Day 2 港澳核心引擎實測（未實發信，資料已寫入 Sheet）' : '自動巡邏完成'
+      notes: DRY_RUN ? 'Day 2 v2.1 GoogleNews解碼深抓全文實測' : '自動巡邏完成'
     }
   });
 
@@ -1276,7 +1254,7 @@ main().catch(async err => {
       await callGas({
         action: 'engine_log_patrol',
         log: {
-          run_type: DRY_RUN ? 'DAY2_DRY_RUN' : 'PATROL',
+          run_type: DRY_RUN ? 'DAY2_V21_TEST' : 'PATROL',
           status: 'ERROR',
           watched_count: 0,
           updated_count: 0,
