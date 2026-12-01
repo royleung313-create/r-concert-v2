@@ -1,27 +1,23 @@
 /**
- * R!Concert V2 — 港澳核心抓取 ＋ AI 交叉核對引擎 (Day 2 定稿版 v2.2)
+ * R!Concert V2 — 港澳台三地核心核對引擎 (Day 3 正式版 v2.3)
  * --------------------------------------------------------------------
- * v2.2 精準修復（針對 v2.1 實測日誌全部 3 個小缺陷）：
- * 1. 徹底根治日期誤判（修復 Pami Clockenflap 12月4-6日被誤標 PAST_CONCERT）：
- *    - 廢除易混淆的 DD/MM/YYYY 格式，改為無歧義 YYYY-MM-DD (YYYY年MM月DD日)
- *    - 加入「JavaScript 時間戳硬校驗守衛」，凡演出結束日大於今天，程式強制禁止標成 PAST_CONCERT
- * 2. 模型順序最佳化 ＋ JSON 容錯解析：
- *    - 實測 gemini-3.5-flash-lite 速度最快且票價/連結提取極準，排第一位（省去 65% 超時重試）
- *    - 保留 gemini-3.5-flash（35秒超時）作後備，並加入 JSON 尾逗號自動修復
- * 3. 清理被 WAF 擋死（403/404/247）的無效直抓，並強化音樂節「時間表 / Timetable / 出場時段」搜尋
+ * v2.3 升級內容：
+ * 1. 正式開放「香港、澳門、台灣」三地（台灣自動切換 zh-TW 新聞源，新增拓元 / KKTIX / 寬宏 / ibon / 遠大 / Live Nation TW / iNDIEVOX 白名單與深層直達連結辨識）
+ * 2. 新增「快達票新舊 projectId 防呆守衛」：同一場次若新舊新聞並存，自動鎖定編號較大的新場次直達 Link，避免被舊文拉回延期前頁面
+ * 3. 優化首封確認信主旨：明確區分「即將演出」與「近期場次已結束・正監察新一輪」
+ * 4. 完整保留：Google News 加密轉址解碼、全文深抓、音樂節陣容及出場時段、JS 時間戳硬守衛、雙 Key 高速秒切
  */
 
 const PRIMARY_KEY = (process.env.GEMINI_PRIMARY_KEY || '').trim();
 const BACKUP_KEY = (process.env.GEMINI_BACKUP_KEY || '').trim();
 const GAS_API_URL = (process.env.GAS_API_URL || '').trim();
 const GAS_API_SECRET = (process.env.GAS_API_SECRET || '').trim();
-const DRY_RUN = String(process.env.DRY_RUN ?? 'true').toLowerCase() !== 'false';
-const ALLOWED_REGIONS = String(process.env.TARGET_REGIONS || '香港,澳門')
+const DRY_RUN = String(process.env.DRY_RUN ?? 'false').toLowerCase() === 'true';
+const ALLOWED_REGIONS = String(process.env.TARGET_REGIONS || '香港,澳門,台灣')
   .split(',')
   .map(s => s.trim())
   .filter(Boolean);
 
-// v2.2 實測最速穩定模型池：flash-lite 優先秒回，3.5-flash 放寬至 35 秒作深度後備
 const GEMINI_MODEL_POOL = [
   { name: 'gemini-3.5-flash-lite', timeoutMs: 25000 },
   { name: 'gemini-flash-lite-latest', timeoutMs: 25000 },
@@ -34,29 +30,41 @@ const AI_STATS = {
   lastSuccess: '尚未呼叫'
 };
 
-// ==================== 1. 地區與官方售票平台設定 ====================
+// ==================== 1. 港澳台地區與官方售票平台設定 ====================
 const REGION_META = {
   '香港': {
     flag: '🇭🇰',
+    newsLocale: { hl: 'zh-HK', gl: 'HK', ceid: 'HK:zh-Hant' },
     queryTerms: '("香港" OR "紅館" OR "啟德" OR "亞博" OR "西九" OR "麥花臣" OR "竹翠公園" OR "中環海濱" OR "Clockenflap" OR "Hong Kong")',
+    ticketKeywords: '票價 OR 公開發售 OR 優先訂票 OR 快達票 OR Cityline OR URBTIX OR Ticketflap OR "Live Nation" OR 懶人包 OR 附連結',
+    festivalKeywords: '音樂節 OR Clockenflap OR Waterbomb OR 西九 OR 陣容 OR 時間表 OR Timetable OR Festival',
     defaultPlatforms: ['hkticketing', 'cityline', 'urbtix', 'ticketflap']
   },
   '澳門': {
     flag: '🇲🇴',
+    newsLocale: { hl: 'zh-HK', gl: 'HK', ceid: 'HK:zh-Hant' },
     queryTerms: '("澳門" OR "威尼斯人" OR "銀河綜藝館" OR "倫敦人" OR "新濠影滙" OR "百老匯" OR "Macau")',
+    ticketKeywords: '票價 OR 公開發售 OR 優先訂票 OR 金光票務 OR 銀河票務 OR 澳門售票網 OR 大麥 OR 懶人包',
+    festivalKeywords: '音樂節 OR 音樂盛典 OR 拼盤 OR 陣容 OR 時間表 OR Festival',
     defaultPlatforms: ['cotaiticketing', 'galaxymacau', 'macauticket', 'damai']
+  },
+  '台灣': {
+    flag: '🇹🇼',
+    newsLocale: { hl: 'zh-TW', gl: 'TW', ceid: 'TW:zh-Hant' },
+    queryTerms: '("台灣" OR "台北" OR "高雄" OR "小巨蛋" OR "大巨蛋" OR "高雄巨蛋" OR "世運主場館" OR "北流" OR "高流" OR "林口體育館" OR "大港開唱" OR "Taipei" OR "Kaohsiung")',
+    ticketKeywords: '票價 OR 搶票 OR 售票 OR 預購 OR 優先購 OR 拓元 OR KKTIX OR 寬宏 OR ibon OR 遠大 OR "Live Nation" OR 座位圖',
+    festivalKeywords: '音樂節 OR 音樂祭 OR 大港開唱 OR 浪人祭 OR 浮現祭 OR 霓虹綠洲 OR 陣容 OR 時間表 OR Timetable OR Festival',
+    defaultPlatforms: ['tixcraft', 'kktix', 'kham', 'ibon']
   }
 };
 
 const PLATFORM_CATALOG = {
+  // 港澳平台
   hkticketing: { id: 'hkticketing', name: 'HK Ticketing 快達票', role: '🎫 港澳官方主力售票網', url: 'https://hkt.hkticketing.com/hant/#/allEvents', color: '#e11d48', domains: ['hkticketing.com'], keywords: ['快達票', 'hkticketing', 'hk ticketing'], regions: ['香港', '澳門'] },
   cityline: { id: 'cityline', name: 'Cityline 購票通', role: '🎫 港澳官方主力售票網', url: 'https://shows.cityline.com/', color: '#e11d48', domains: ['cityline.com'], keywords: ['cityline', '購票通'], regions: ['香港', '澳門'] },
   urbtix: { id: 'urbtix', name: 'URBTIX 城市售票網', role: '🎫 香港官方主力售票網', url: 'https://www.urbtix.hk/', color: '#e11d48', domains: ['urbtix.hk'], keywords: ['urbtix', '城市售票網'], regions: ['香港'] },
   ticketflap: { id: 'ticketflap', name: 'Ticketflap 官方售票網', role: '🎫 香港專場 / 音樂節官方售票', url: 'https://www.ticketflap.com/zh-hant', color: '#0284c7', domains: ['ticketflap.com'], keywords: ['ticketflap'], regions: ['香港'] },
-  kktix: { id: 'kktix', name: 'KKTIX 售票網', role: '🎫 獨立演出 / 音樂節官方售票', url: 'https://kktix.com/', color: '#059669', domains: ['kktix.cc', 'kktix.com'], keywords: ['kktix'], regions: ['香港', '台灣'] },
-  livenation: { id: 'livenation', name: 'Live Nation HK 官方專頁', role: '⭐ 主辦方官方優先 / 購票入口', url: 'https://www.livenation.hk/', color: '#7c3aed', domains: ['livenation.hk'], keywords: ['livenation', 'live nation'], regions: ['香港', '澳門'] },
-  klook: { id: 'klook', name: 'Klook 官方優先 / 門票專頁', role: '✈️ 官方優先套票 / 門票', url: 'https://www.klook.com/zh-HK/event/', color: '#ea580c', domains: ['klook.com'], keywords: ['klook', '客路'], regions: ['香港', '澳門'] },
-  trip: { id: 'trip', name: 'Trip.com 官方優先 / 門票專頁', role: '✈️ 官方率先發售 / 門票', url: 'https://hk.trip.com/events/', color: '#2563eb', domains: ['trip.com'], keywords: ['trip.com', '攜程'], regions: ['香港', '澳門'] },
+  livenation: { id: 'livenation', name: 'Live Nation HK 官方專頁', role: '⭐ 主辦方官方優先 / 購票入口', url: 'https://www.livenation.hk/', color: '#7c3aed', domains: ['livenation.hk'], keywords: ['livenation.hk', 'live nation hk'], regions: ['香港', '澳門'] },
   fantopia: { id: 'fantopia', name: 'Fantopia 官方售票', role: '🎫 港澳官方指定售票', url: 'https://www.fantopia.io/', color: '#9333ea', domains: ['fantopia.io'], keywords: ['fantopia'], regions: ['香港', '澳門'] },
   bookyay: { id: 'bookyay', name: 'Bookyay 官方售票', role: '🎫 香港活動 / 音樂節售票', url: 'https://www.bookyay.com/', color: '#0ea5e9', domains: ['bookyay.com'], keywords: ['bookyay'], regions: ['香港'] },
   popticket: { id: 'popticket', name: 'POPTICKET 撲飛', role: '🎫 香港獨立演出售票', url: 'https://www.popticket.hk/', color: '#db2777', domains: ['popticket.hk'], keywords: ['popticket', '撲飛'], regions: ['香港'] },
@@ -66,26 +74,38 @@ const PLATFORM_CATALOG = {
   cotaiticketing: { id: 'cotaiticketing', name: '金光票務 Cotai Ticketing', role: '🎫 澳門威尼斯人 / 倫敦人官方售票', url: 'https://hk.cotaiticketing.com/', color: '#0284c7', domains: ['cotaiticketing.com'], keywords: ['金光票務', 'cotaiticketing', 'cotai ticketing'], regions: ['澳門'] },
   galaxymacau: { id: 'galaxymacau', name: '澳門銀河票務 Galaxy Ticketing', role: '🎫 澳門銀河 / 百老匯官方售票', url: 'https://www.galaxyticketing.com/', color: '#ca8a04', domains: ['galaxyticketing.com'], keywords: ['銀河票務', 'galaxyticketing', 'galaxy ticketing'], regions: ['澳門'] },
   macauticket: { id: 'macauticket', name: '澳門售票網 MacauTicket (廣星)', role: '🎫 澳門官方售票網', url: 'https://www.macauticket.com/', color: '#059669', domains: ['macauticket.com'], keywords: ['澳門售票網', '廣星', 'macauticket'], regions: ['澳門'] },
+
+  // 台灣平台
+  tixcraft: { id: 'tixcraft', name: '拓元售票系統 tixCraft', role: '🎫 台灣官方第一主力售票網', url: 'https://tixcraft.com/', color: '#0284c7', domains: ['tixcraft.com'], keywords: ['拓元', 'tixcraft'], regions: ['台灣'] },
+  kham: { id: 'kham', name: '寬宏售票系統', role: '🎫 台灣官方主力售票網', url: 'https://kham.com.tw/', color: '#db2777', domains: ['kham.com.tw'], keywords: ['寬宏', 'kham'], regions: ['台灣'] },
+  ibon: { id: 'ibon', name: 'ibon 售票系統', role: '🎫 台灣官方主力售票網', url: 'https://ticket.ibon.com.tw/', color: '#16a34a', domains: ['ticket.ibon.com.tw'], keywords: ['ibon'], regions: ['台灣'] },
+  ticketplus: { id: 'ticketplus', name: 'Ticket Plus 遠大售票系統', role: '🎫 台灣官方主力售票網', url: 'https://ticketplus.com.tw/', color: '#2563eb', domains: ['ticketplus.com.tw'], keywords: ['遠大', 'ticket plus', 'ticketplus'], regions: ['台灣'] },
+  livenationtw: { id: 'livenationtw', name: 'Live Nation Taiwan 官方專頁', role: '⭐ 台灣主辦方官方優先 / 購票入口', url: 'https://www.livenation.com.tw/', color: '#7c3aed', domains: ['livenation.com.tw'], keywords: ['live nation taiwan', '理想國', 'livenation.com.tw'], regions: ['台灣'] },
+  indievox: { id: 'indievox', name: 'iNDIEVOX 獨立音樂售票', role: '🎪 台灣獨立演出 / 音樂祭售票', url: 'https://www.indievox.com/', color: '#ea580c', domains: ['indievox.com'], keywords: ['indievox'], regions: ['台灣'] },
+
+  // 跨區共用平台
+  kktix: { id: 'kktix', name: 'KKTIX 官方售票網', role: '🎫 港台主力 / 獨立演出售票', url: 'https://kktix.com/', color: '#059669', domains: ['kktix.cc', 'kktix.com'], keywords: ['kktix'], regions: ['香港', '台灣'] },
+  klook: { id: 'klook', name: 'Klook 官方優先 / 門票專頁', role: '✈️ 官方優先套票 / 門票', url: 'https://www.klook.com/zh-HK/event/', color: '#ea580c', domains: ['klook.com'], keywords: ['klook', '客路'], regions: ['香港', '澳門', '台灣'] },
+  trip: { id: 'trip', name: 'Trip.com 官方優先 / 門票專頁', role: '✈️ 官方率先發售 / 門票', url: 'https://hk.trip.com/events/', color: '#2563eb', domains: ['trip.com'], keywords: ['trip.com', '攜程'], regions: ['香港', '澳門', '台灣'] },
   damai: { id: 'damai', name: '大麥網 Damai', role: '🎫 大中華區官方指定售票', url: 'https://www.damai.cn/', color: '#db2777', domains: ['damai.cn'], keywords: ['大麥', 'damai'], regions: ['香港', '澳門'] },
-  weverse: { id: 'weverse', name: 'Weverse 官方會員優先', role: '⭐ 官方 Fanclub 會員優先專區', url: 'https://weverse.io/', color: '#9333ea', domains: ['weverse.io'], keywords: ['weverse', '會員優先'], regions: ['香港', '澳門'] }
+  weverse: { id: 'weverse', name: 'Weverse 官方會員優先', role: '⭐ 官方 Fanclub 會員優先專區', url: 'https://weverse.io/', color: '#9333ea', domains: ['weverse.io'], keywords: ['weverse', '會員優先'], regions: ['香港', '澳門', '台灣'] }
 };
 
 const SCALPER_BLACKLIST = [
-  'viagogo.com', 'viagogo.hk', 'stubhub.com', 'stubhub.hk', 'carousell.com', 'carousell.com.hk',
-  'ticketbuynow.com', 'ticombo.com', 'gigsberg.com', 'vividseats.com', 'ticketnetwork.com',
-  'seatgeek.com', 'gotickets.com', 'hello-tickets.com', 'ypiao.com', 'yanchupiaowu.com'
+  'viagogo.com', 'viagogo.hk', 'viagogo.tw', 'stubhub.com', 'stubhub.hk', 'stubhub.tw',
+  'carousell.com', 'carousell.com.hk', 'ticketbuynow.com', 'ticombo.com', 'gigsberg.com',
+  'vividseats.com', 'ticketnetwork.com', 'seatgeek.com', 'gotickets.com', 'hello-tickets.com',
+  'ypiao.com', 'yanchupiaowu.com', 'tixinn.com'
 ];
 
 const OFFICIAL_DEEP_LINK_PATTERNS = [
+  // 港澳深層購票專頁
   /^https?:\/\/hkt\.hkticketing\.com\/(?:hant|hans|en)\/#\/allEvents\/detail\?projectId=\d+/i,
   /^https?:\/\/premier\.hkticketing\.com\/shows\/show\.aspx\?sh=[a-z0-9_.-]+/i,
   /^https?:\/\/(?:priority|shows|venue|www|cultural)\.cityline\.com\/(?:tc|en|sc|Events|utsvInternet|202\d)\/.{4,}/i,
   /^https?:\/\/(?:www\.)?urbtix\.hk\/event-detail\/\d+\/?/i,
   /^https?:\/\/(?:www\.)?ticketflap\.com\/(?:zh-hant\/|en\/)?[a-z0-9][a-z0-9_-]{3,}/i,
-  /^https?:\/\/[a-z0-9-]+\.kktix\.cc\/events\/[a-z0-9_.-]+/i,
   /^https?:\/\/(?:www\.)?livenation\.hk\/(?:show|event|artist-)\/[a-z0-9_./-]+/i,
-  /^https?:\/\/(?:www\.)?klook\.com\/(?:zh-HK|en-HK|zh-TW)\/(?:event-detail|activity)\/[a-z0-9_-]+/i,
-  /^https?:\/\/(?:hk\.|www\.)?trip\.com\/(?:events|things-to-do)\/[a-z0-9_./-]{6,}/i,
   /^https?:\/\/(?:www\.)?fantopia\.io\/(?:events-tickets|event)\/[a-z0-9_./-]+/i,
   /^https?:\/\/(?:www\.)?bookyay\.com\/events\/[a-z0-9_.-]+/i,
   /^https?:\/\/(?:www\.)?popticket\.hk\/event\/[a-z0-9_.-]+/i,
@@ -95,7 +115,20 @@ const OFFICIAL_DEEP_LINK_PATTERNS = [
   /^https?:\/\/(?:hk\.|www\.)?cotaiticketing\.com\/[a-z0-9_./-]{8,}/i,
   /^https?:\/\/(?:www\.)?galaxyticketing\.com\/[a-z0-9_./-]{8,}/i,
   /^https?:\/\/(?:www\.)?macauticket\.com\/TicketWeb2023\/programme\/[a-z0-9_.-]+/i,
-  /^https?:\/\/detail\.damai\.cn\/item\.htm\?id=\d+/i
+  /^https?:\/\/detail\.damai\.cn\/item\.htm\?id=\d+/i,
+
+  // 台灣深層購票專頁
+  /^https?:\/\/tixcraft\.com\/activity\/(?:detail|game)\/[a-z0-9_.-]+/i,
+  /^https?:\/\/[a-z0-9-]+\.kktix\.cc\/events\/[a-z0-9_.-]+/i,
+  /^https?:\/\/(?:www\.)?kham\.com\.tw\/application\/UTK02\/UTK0201_[^"'<>\s]+/i,
+  /^https?:\/\/ticket\.ibon\.com\.tw\/ActivityInfo\/Details\/\d+/i,
+  /^https?:\/\/ticketplus\.com\.tw\/activity\/[a-z0-9_-]+/i,
+  /^https?:\/\/(?:www\.)?livenation\.com\.tw\/(?:show|event|artist-)\/[a-z0-9_./-]+/i,
+  /^https?:\/\/(?:www\.)?indievox\.com\/activity\/detail\/[a-z0-9_.-]+/i,
+
+  // 跨區旅遊票務專頁
+  /^https?:\/\/(?:www\.)?klook\.com\/(?:zh-HK|en-HK|zh-TW)\/(?:event-detail|activity)\/[a-z0-9_-]+/i,
+  /^https?:\/\/(?:hk\.|tw\.|www\.)?trip\.com\/(?:events|things-to-do)\/[a-z0-9_./-]{6,}/i
 ];
 
 const JUNK_TITLE_REGEX = /打卡位|自拍亭|快閃店|pop-up|應援咖啡|野生捕獲|飯拍|直拍|fancam|接機|送機|演唱會造型|專屬戰袍|穿搭|送花籃|菠蘿包|黃牛黨|假飛騙案|防詐騙|scam|reseller|cautions fans/i;
@@ -106,15 +139,11 @@ const BROWSER_HEADERS = {
   'Accept-Language': 'zh-HK,zh-TW;q=0.9,zh;q=0.8,en;q=0.7'
 };
 
-// ==================== 2. 基礎工具與無歧義日期工具 ====================
+// ==================== 2. 基礎工具與守衛 ====================
 function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
 }
 
-/**
- * 強制輸出無歧義香港時間：2026年12月01日 13:35 (ISO: 2026-12-01)
- * 徹底杜絕 AI 把 01/12/2026 誤看成美式月/日！
- */
 function getTodayHKInfo() {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Hong_Kong',
@@ -188,6 +217,35 @@ function isOfficialDeepTicketUrl(url) {
   return OFFICIAL_DEEP_LINK_PATTERNS.some(re => re.test(clean));
 }
 
+/**
+ * 提取快達票 projectId 數值（數字越大代表越新開的場次，用來防範舊新聞內的過期場次連結）
+ */
+function extractHktProjectId(url) {
+  const m = String(url || '').match(/hkt\.hkticketing\.com\/[^#]+#\/allEvents\/detail\?projectId=(\d+)/i);
+  if (!m) return null;
+  try { return BigInt(m[1]); } catch { return null; }
+}
+
+/**
+ * 比較並保留較新的官方直達連結（特別針對快達票新舊 projectId 防呆）
+ */
+function pickNewerDirectUrl(candidateUrl, existingUrl) {
+  const cur = String(candidateUrl || '').trim();
+  const old = String(existingUrl || '').trim();
+  if (!cur) return old;
+  if (!old) return cur;
+
+  const curPid = extractHktProjectId(cur);
+  const oldPid = extractHktProjectId(old);
+  if (curPid !== null && oldPid !== null) {
+    if (oldPid > curPid) {
+      console.log(`      🛡️ [快達票新舊ID守衛] 保留較新 projectId=${oldPid}，忽略舊連結 projectId=${curPid}`);
+      return old;
+    }
+  }
+  return cur;
+}
+
 function extractOfficialUrlsFromHtml(html, baseUrl = '') {
   const found = new Set();
   const text = String(html || '');
@@ -221,9 +279,6 @@ async function verifyOfficialTicketUrl(url) {
   }
 }
 
-/**
- * 容錯 JSON 解析（自動修復偶發尾逗號或控制字元）
- */
 function parseJsonLenient(rawText) {
   const match = String(rawText || '').match(/\{[\s\S]*\}/);
   if (!match) return null;
@@ -232,9 +287,7 @@ function parseJsonLenient(rawText) {
     return JSON.parse(candidate);
   } catch {
     try {
-      const cleaned = candidate
-        .replace(/,\s*([}\]])/g, '$1')
-        .replace(/[\u0000-\u0019]+/g, ' ');
+      const cleaned = candidate.replace(/,\s*([}\]])/g, '$1').replace(/[\u0000-\u0019]+/g, ' ');
       return JSON.parse(cleaned);
     } catch {
       return null;
@@ -242,16 +295,10 @@ function parseJsonLenient(rawText) {
   }
 }
 
-/**
- * JavaScript 時間戳硬校驗守衛：
- * 絕不讓 AI 把未開騷的活動（如 12月4-6日 Clockenflap）誤標成 PAST_CONCERT，
- * 也確保已經演完超過 12 小時的場次一定歸類為 PAST_CONCERT。
- */
 function enforceDateStatusGuard(ev) {
   let endMs = ev.event_end_iso ? Date.parse(ev.event_end_iso) : NaN;
   let startMs = ev.event_start_iso ? Date.parse(ev.event_start_iso) : NaN;
 
-  // 若 AI 忘填 ISO，嘗試從中文日期（如 2026年12月4日至6日）補算結束時間
   if (isNaN(endMs) && ev.event_date_text) {
     const yMatch = ev.event_date_text.match(/(202[5-9])\s*年/);
     if (yMatch) {
@@ -261,7 +308,6 @@ function enforceDateStatusGuard(ev) {
         const last = mdMatches[mdMatches.length - 1];
         let endM = parseInt(last[1], 10);
         let endD = parseInt(last[2], 10);
-        // 檢查末尾如「日至6日」「- 6日」
         const tailDay = ev.event_date_text.match(/(?:至|-|~|及|、)\s*(\d{1,2})\s*日/);
         if (tailDay) {
           const td = parseInt(tailDay[1], 10);
@@ -284,16 +330,14 @@ function enforceDateStatusGuard(ev) {
 
   const nowMs = Date.now();
   if (refEndMs > nowMs) {
-    // 尚未結束（未來或進行中）：強制禁止 PAST_CONCERT
     if (ev.status === 'PAST_CONCERT') {
       const hasSaleInfo = Boolean(ev.verified_direct_url) ||
         (ev.public_sale_text && ev.public_sale_text !== '待定') ||
         (ev.price_info && ev.price_info !== '待定');
       ev.status = hasSaleInfo ? 'ON_SALE' : 'ANNOUNCED';
-      console.log(`      🛡️ [時間守衛修正] 演出未結束 (${ev.event_date_text})，狀態由 PAST_CONCERT 修正為 ${ev.status}`);
+      console.log(`      🛡️ [時間守衛修正] 演出未結束 (${ev.event_date_text})，狀態修正為 ${ev.status}`);
     }
   } else if (nowMs - refEndMs > 12 * 3600 * 1000) {
-    // 已結束超過 12 小時：強制歸類 PAST_CONCERT
     if (ev.status !== 'PAST_CONCERT') {
       ev.status = 'PAST_CONCERT';
       console.log(`      🛡️ [時間守衛修正] 演出已結束 (${ev.event_date_text})，狀態修正為 PAST_CONCERT`);
@@ -302,7 +346,7 @@ function enforceDateStatusGuard(ev) {
   return ev;
 }
 
-// ==================== 3. Google News RSS 加密網址解碼器 ====================
+// ==================== 3. Google News 加密轉址解碼器 ====================
 async function decodeGoogleNewsUrl(gnewsUrl) {
   try {
     const u = new URL(gnewsUrl);
@@ -452,9 +496,9 @@ async function callGeminiJson(promptText, taskLabel = 'AI核對') {
   throw new Error(`全部模型與雙 Key 均失敗：${lastErr}`);
 }
 
-// ==================== 6. Google News RSS ＋ 解碼深抓真實報導全文 ====================
-async function fetchGoogleNewsRss(query, limit = 10) {
-  const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=zh-HK&gl=HK&ceid=HK:zh-Hant`;
+// ==================== 6. Google News RSS (港澳/台灣分區) ＋ 解碼深抓全文 ====================
+async function fetchGoogleNewsRss(query, locale = { hl: 'zh-HK', gl: 'HK', ceid: 'HK:zh-Hant' }, limit = 10) {
+  const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${locale.hl}&gl=${locale.gl}&ceid=${locale.ceid}`;
   const items = [];
   try {
     const res = await fetchWithTimeout(url, {}, 10000);
@@ -468,7 +512,7 @@ async function fetchGoogleNewsRss(query, limit = 10) {
       const link = decodeXmlEntities((block.match(/<link>([\s\S]*?)<\/link>/i) || [])[1] || '');
       const desc = stripHtml(decodeXmlEntities((block.match(/<description>([\s\S]*?)<\/description>/i) || [])[1] || ''));
       const pubDate = decodeXmlEntities((block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i) || [])[1] || '');
-      const sourceName = decodeXmlEntities((block.match(/<source[^>]*>([\s\S]*?)<\/source>/i) || [])[1] || 'GoogleNewsHK');
+      const sourceName = decodeXmlEntities((block.match(/<source[^>]*>([\s\S]*?)<\/source>/i) || [])[1] || 'GoogleNews');
       if (title && link && !JUNK_TITLE_REGEX.test(title)) {
         const pubMs = Date.parse(pubDate) || 0;
         items.push({ source: sourceName, title, url: link, snippet: desc, pubDate, pubMs });
@@ -488,10 +532,10 @@ function scoreNewsForDeepFetch(item) {
   else if (ageDays <= 45) score += 35;
   else if (ageDays <= 120) score += 10;
 
-  if (/票價|公售|公開發售|優先|搶飛|購票|附連結|座位表|攻略|懶人包|定檔|加推|抽籤|實名/.test(title)) score += 45;
-  if (/音樂節|Clockenflap|陣容|名單|時間表|Timetable|出場時間|西九|Waterbomb/i.test(title)) score += 45;
+  if (/票價|公售|公開發售|優先|搶飛|搶票|購票|售票|附連結|座位表|座位圖|攻略|懶人包|定檔|加推|加場|抽籤|實名/.test(title)) score += 45;
+  if (/音樂節|音樂祭|Clockenflap|大港開唱|陣容|名單|時間表|Timetable|出場時間|西九|Waterbomb/i.test(title)) score += 45;
 
-  if (/香港01|HK01|港生活|UHK|U Lifestyle|點新聞|星島|新假期|HolidaySmart|Time Out|am730|TOPick|經濟日報|明報|Vogue|KKBOX|Timable/i.test(src + title)) {
+  if (/香港01|HK01|港生活|UHK|U Lifestyle|點新聞|星島|新假期|HolidaySmart|Time Out|am730|TOPick|經濟日報|明報|Vogue|ELLE|KKBOX|Timable|ETtoday|聯合新聞網|UDN|中時|自由時報|鏡週刊|吹音樂|LINE TODAY|Yahoo奇摩/i.test(src + title)) {
     score += 30;
   }
   return score;
@@ -502,9 +546,9 @@ function extractFocusedExcerpt(fullText, aliases, maxLen = 2800) {
   const low = fullText.toLowerCase();
   const focusKeywords = [
     ...aliases.map(a => a.toLowerCase()),
-    '票價', 'hk$', 'hkd', '公開發售', '公售', '優先訂票', '優先購', '開賣', '抽籤',
-    '快達票', 'hkticketing', 'cityline', 'urbtix', 'ticketflap', 'livenation',
-    '時間表', 'timetable', '演出時間', '出場時間', '舞台', '陣容', '名單', 'lineup', 'clockenflap'
+    '票價', 'hk$', 'hkd', 'nt$', 'ntd', '台幣', '公開發售', '公售', '優先訂票', '優先購', '預購', '開賣', '搶票', '抽籤',
+    '快達票', 'hkticketing', 'cityline', 'urbtix', 'ticketflap', 'livenation', '拓元', 'tixcraft', 'kktix', '寬宏', 'ibon', '遠大',
+    '時間表', 'timetable', '演出時間', '出場時間', '舞台', '陣容', '名單', 'lineup', 'clockenflap', '大港開唱'
   ];
 
   let out = fullText.slice(0, 900);
@@ -619,14 +663,14 @@ async function ensureArtistProfile(rawInput, existingCanonical, profiles) {
   }
 
   console.log(`   🆕 新歌手自動建檔中：「${rawInput}」...`);
-  const gRes = await fetchGoogleNewsRss(`"${rawInput}" (歌手 OR 樂隊 OR 演唱會 OR 音樂節)`, 5);
+  const gRes = await fetchGoogleNewsRss(`"${rawInput}" (歌手 OR 樂隊 OR 樂團 OR 演唱會 OR 音樂節)`, REGION_META['香港'].newsLocale, 5);
   const hints = gRes.map(x => `- ${x.title}`).join('\n').slice(0, 1200);
 
   const prompt = `你是音樂資料庫管理員。用戶輸入想追蹤的歌手／團體名稱為：「${rawInput}」。
-請參考以下香港搜尋參考標題，辨識最著名且最符合香港樂迷語境的音樂人，建立標準《歌手身分檔》。
+請參考以下華語搜尋參考標題，辨識最著名且最符合港台樂迷語境的音樂人，建立標準《歌手身分檔》。
 只輸出純 JSON（不要 Markdown）：
 {
-  "canonical_artist": "標準顯示名稱（例：陳奕迅 (Eason Chan)、Charlie Puth、pami (徐嘉琳)、BIGBANG）",
+  "canonical_artist": "標準顯示名稱（例：陳奕迅 (Eason Chan)、Charlie Puth、Pami (徐嘉琳)、BIGBANG）",
   "en_name": "主要英文或羅馬拼音名",
   "aliases": ["包含中文名、英文全名、常用藝名/暱稱的 3 至 6 個檢索別名"],
   "identity_note": "15至30字身分特徵備註，用於防止同名撞人",
@@ -671,24 +715,31 @@ async function investigateArtistInRegion(profile, region) {
 
   const kwOr = mainTerms.slice(0, 3).map(t => `"${t}"`).join(' OR ');
 
-  // 三路並行：專場 ＋ 票務連結 ＋ 音樂節陣容及時間表
-  const gQueryMain = `(${kwOr}) ${regMeta.queryTerms} (演唱會 OR 開騷 OR 門票 OR 公售 OR 優先 OR 抽籤 OR Concert)`;
-  const gQueryTicket = `(${kwOr}) "${region}" (票價 OR 公開發售 OR 優先訂票 OR 快達票 OR Cityline OR URBTIX OR Ticketflap OR "Live Nation" OR 懶人包 OR 附連結)`;
-  const gQueryFestival = `(${kwOr}) "${region}" (音樂節 OR Clockenflap OR Waterbomb OR 西九 OR 陣容 OR 時間表 OR Timetable OR Festival)`;
+  const gQueryMain = `(${kwOr}) ${regMeta.queryTerms} (演唱會 OR 開騷 OR 開唱 OR 門票 OR 公售 OR 搶票 OR 優先 OR 抽籤 OR Concert)`;
+  const gQueryTicket = `(${kwOr}) "${region}" (${regMeta.ticketKeywords})`;
+  const gQueryFestival = `(${kwOr}) "${region}" (${regMeta.festivalKeywords})`;
 
   const [gMain, gTicket, gFest] = await Promise.all([
-    fetchGoogleNewsRss(gQueryMain, 8),
-    fetchGoogleNewsRss(gQueryTicket, 8),
-    fetchGoogleNewsRss(gQueryFestival, 6)
+    fetchGoogleNewsRss(gQueryMain, regMeta.newsLocale, 8),
+    fetchGoogleNewsRss(gQueryTicket, regMeta.newsLocale, 8),
+    fetchGoogleNewsRss(gQueryFestival, regMeta.newsLocale, 6)
   ]);
 
   const allNews = [...gTicket, ...gFest, ...gMain];
   const deep = await decodeAndDeepFetchArticles(allNews, mainTerms, 5);
 
   const verifiedTicketUrls = [];
-  for (const u of deep.harvestedOfficialUrls.slice(0, 6)) {
+  for (const u of deep.harvestedOfficialUrls.slice(0, 8)) {
     if (await verifyOfficialTicketUrl(u)) verifiedTicketUrls.push(u);
   }
+
+  // 快達票候選連結按 projectId 由大到小排序（最新場次排第一）
+  verifiedTicketUrls.sort((a, b) => {
+    const pidA = extractHktProjectId(a);
+    const pidB = extractHktProjectId(b);
+    if (pidA !== null && pidB !== null) return pidB > pidA ? 1 : (pidB < pidA ? -1 : 0);
+    return 0;
+  });
 
   console.log(`   🔎 [${profile.canonical_artist} - ${region}] 搜證完成：新聞(${allNews.length})｜解碼(${deep.decodedCount})｜深抓全文(${deep.fetchedPages.length})｜驗證真Link(${verifiedTicketUrls.length})`);
   if (verifiedTicketUrls.length > 0) {
@@ -716,10 +767,11 @@ async function investigateArtistInRegion(profile, region) {
     : '  （暫未抓到已驗證之單場深層購票專頁網址）';
 
   const todayInfo = getTodayHKInfo();
+  const regionPlatformIds = Object.keys(PLATFORM_CATALOG).filter(id => PLATFORM_CATALOG[id].regions.includes(region)).join(', ');
 
-  const auditPrompt = `今天香港時間是：${todayInfo.display}。
+  const auditPrompt = `今天香港/台北時間是：${todayInfo.display}。
 你是「R!Concert V2 極度嚴謹的演唱會與音樂節核對總編輯」。
-請【嚴格根據以下實時抓取的網頁全文與新聞標題】進行交叉核對，找出目標歌手在「${region}」於 2026 至 2027 年的所有【已確認個人/團體專場演唱會】及【已確認參演之音樂節／大型音樂演出】。
+請【嚴格根據以下實時抓取的網頁全文與新聞標題】進行交叉核對，找出目標歌手在「${region}」於 2026 至 2027 年的所有【已確認個人/團體專場演唱會】及【已確認參演之音樂節／音樂祭】。
 
 【目標歌手身分鎖定（嚴防同名撞人）】：
 - 標準名稱：${profile.canonical_artist}
@@ -728,20 +780,20 @@ async function investigateArtistInRegion(profile, region) {
 - 身分特徵：${profile.identity_note}
 
 【嚴格核對鐵律】：
-1. **身分驗明正身**：必須確定證據中的演出者真的是上述目標歌手（符合身分特徵）。
+1. **身分與地區雙重核實**：必須確定演出者真的是上述目標歌手，且舉辦地點確實位於「${region}」（切勿把其他地區巡演混入${region}）。
 2. **專場與音樂節並重（分別建項）**：
    - 個人或團體專場填 "SOLO"。
-   - 音樂節／大型拼盤參演（例：Clockenflap、西九音樂節、Waterbomb，只要【真實網頁全文】的演出名單／陣容確實出現目標歌手），必須建項並填 "FESTIVAL"！
+   - 音樂節／音樂祭／大型拼盤參演（例：Clockenflap、西九音樂節、大港開唱、浪人祭等，只要【真實網頁全文】演出陣容確實出現目標歌手），必須建項並填 "FESTIVAL"！
 3. **精確提取完整日期、票價與售票時間（嚴禁偷懶寫待定）**：
-   - 必須從【真實網頁全文】提取**具體演出年月日（如 2027年4月21日及22日）**、**完整票價等級**、**優先訂票詳情與時間**、**公開發售／抽籤詳情與時間**。
-   - 若場次曾延期／改期／改抽籤制，以最新日期的新聞與全文為準。
+   - 必須從【真實網頁全文】提取**具體演出年月日**、**由高至低完整票價等級**（香港用 HK$，澳門用 MOP/HK$，台灣用 NT$）、**優先訂票／預購詳情與時間**、**公開發售／抽籤詳情與時間**。
+   - 若場次曾延期／改期／改抽籤制，必須以最新日期的新聞與全文為準。
 4. **音樂節演出次序時間 (set_time_info)**：
-   - 若 event_type 為 "FESTIVAL"，全文有寫目標歌手邊一日（例：12月5日 星期六）、邊個舞台或幾點出場就準確填寫；未見具體出場時間則填「官方尚未公布具體出場時間（通常開騷前 1–2 週公布）」。
+   - 若 event_type 為 "FESTIVAL"，全文有寫目標歌手邊一日、邊個舞台或幾點出場就準確填寫；未見具體出場時間則填「官方尚未公布具體出場時間（通常開騷前 1–2 週公布）」。
    - 若 event_type 為 "SOLO" 填 ""。
-5. **機器時間 ISO (+08:00)**：凡有明確年月日（及鐘數）的演出開始日 (event_start_iso)、演出結束日 (event_end_iso)、優先開賣日、公開發售日，必須輸出標準 ISO（例："2026-12-04T00:00:00+08:00"、"2026-12-06T23:59:59+08:00"）；無明確日期填 ""。
-6. **已驗證官方直達連結 (verified_direct_url)**：必須從下方【已通過實測之官方購票專頁候選清單】挑選最吻合該場次的一條完整網址；無吻合網址填 ""，嚴禁自編網址或填新聞連結！
+5. **機器時間 ISO (+08:00)**：凡有明確年月日（及鐘數）的演出開始日 (event_start_iso)、演出結束日 (event_end_iso)、優先開賣日、公開發售日，必須輸出標準 ISO（例："2026-12-04T00:00:00+08:00"）；無明確日期填 ""。
+6. **已驗證官方直達連結 (verified_direct_url)**：必須從下方【已通過實測之官方購票專頁候選清單】挑選最吻合該場次的一條完整網址（如同一售票網出現多個編號，優先選排在較前／projectId 較大的最新場次）；無吻合網址填 ""，嚴禁自編網址或填新聞連結！
 7. **狀態 status 定義（嚴格對照今天 ${todayInfo.isoDate}）**：
-   - 只有當演出結束日期 **嚴格早於 ${todayInfo.isoDate}** 時才可填 "PAST_CONCERT"！若演出在 ${todayInfo.isoDate} 或之後（例如 2026-12-04 至 2026-12-06），**絕對不可填 PAST_CONCERT**！
+   - 只有當演出結束日期 **嚴格早於 ${todayInfo.isoDate}** 時才可填 "PAST_CONCERT"！
    - "ENCORE_ON_SALE"：最新宣布加場或加推門票
    - "ON_SALE"：已開賣發售中、正在抽籤登記、或已公布確切開賣日期時間（且演出未結束）
    - "ANNOUNCED"：已官宣開騷或參演音樂節，但具體賣飛日期仍未公布
@@ -769,13 +821,13 @@ ${uniqueNewsSummary.join('\n')}
       "event_end_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
       "set_time_info": "音樂節具體出場日期/舞台/時段 或 空字串",
       "price_info": "由高至低完整列出所有票價等級 或 待定",
-      "presale_text": "優先訂票資格、平台及具體開賣日期時間 或 待定",
+      "presale_text": "優先訂票/預購資格、平台及具體開賣日期時間 或 待定",
       "presale_start_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
       "public_sale_text": "公開發售/抽籤平台、具體開賣日期時間及狀態 或 待定",
       "public_sale_start_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
       "status": "ENCORE_ON_SALE / ON_SALE / ANNOUNCED / SOLD_OUT / PAST_CONCERT",
       "verified_direct_url": "從候選清單選出之官方購票專頁網址 或 空字串",
-      "platform_ids": ["從 hkticketing, cityline, urbtix, ticketflap, kktix, livenation, klook, trip, fantopia, bookyay, popticket, artmate, westk, clockenflap, cotaiticketing, galaxymacau, macauticket, damai, weverse 選出有實際關聯的 1 至 3 個 ID"],
+      "platform_ids": ["從 ${regionPlatformIds} 選出有實際關聯的 1 至 3 個 ID"],
       "source_urls": ["1 至 2 條支持以上資料的真實來源網址（不要填 news.google.com）"]
     }
   ]
@@ -861,7 +913,6 @@ ${uniqueNewsSummary.join('\n')}
       source_urls: cleanSources
     };
 
-    // 🔥 關鍵：經 JavaScript 時間戳硬校驗守衛修正任何 AI 日期誤判
     validatedEvents.push(enforceDateStatusGuard(builtEv));
   }
 
@@ -936,13 +987,14 @@ function evaluateNotificationTriggers(newEv, oldEv) {
 
 function toEmailCard(ev, region, trigger) {
   const regMeta = REGION_META[region] || { flag: '📍' };
-  if (!ev) return { region, flag: regMeta.flag, found: false };
+  if (!ev) return { region, flag: regMeta.flag, found: false, isPast: false };
   const isPast = ev.status === 'PAST_CONCERT';
   const isSoldOut = ev.status === 'SOLD_OUT';
   return {
     region,
     flag: regMeta.flag,
     found: true,
+    isPast,
     eventType: ev.event_type,
     bannerColor: trigger?.color || (isPast ? '#a855f7' : (isSoldOut ? '#f59e0b' : '#10b981')),
     bannerTitle: trigger
@@ -966,7 +1018,7 @@ function toEmailCard(ev, region, trigger) {
 async function main() {
   const todayInfo = getTodayHKInfo();
   console.log('==============================================================');
-  console.log(`🚀 R!Concert V2 核對引擎 v2.2｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
+  console.log(`🚀 R!Concert V2 核對引擎 v2.3｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
   console.log(`🌏 本次涵蓋地區：${ALLOWED_REGIONS.join('、')}｜香港時間：${todayInfo.display}`);
   console.log('==============================================================\n');
 
@@ -982,7 +1034,21 @@ async function main() {
   const existingEvents = state.events || [];
   console.log(`📋 已載入資料庫：有效訂閱 ${subscriptions.length} 筆｜歌手檔 ${profiles.length} 筆｜既有事件 ${existingEvents.length} 筆\n`);
 
-  if (subscriptions.length === 0) return;
+  if (subscriptions.length === 0) {
+    await callGas({
+      action: 'engine_log_patrol',
+      log: {
+        run_type: DRY_RUN ? 'DRY_RUN' : 'PATROL',
+        status: 'OK',
+        watched_count: 0,
+        updated_count: 0,
+        emails_sent: 0,
+        ai_engine_msg: '待命中（目前無生效訂閱）',
+        notes: '巡邏正常完成'
+      }
+    });
+    return;
+  }
 
   const watchGroups = new Map();
   const pendingInitialSubs = [];
@@ -1031,7 +1097,11 @@ async function main() {
 
       for (const ev of verifiedEvents) {
         const oldEv = findExistingEvent(ev, existingEvents);
-        if (oldEv) ev.event_id = String(oldEv.event_id);
+        if (oldEv) {
+          ev.event_id = String(oldEv.event_id);
+          // 快達票新舊 projectId 防呆：不讓舊報導把已抓到的新場連結覆蓋掉
+          ev.verified_direct_url = pickNewerDirectUrl(ev.verified_direct_url, oldEv.verified_direct_url);
+        }
 
         const { triggers, nextFlags } = evaluateNotificationTriggers(ev, oldEv);
         ev.notified_flags = nextFlags;
@@ -1073,6 +1143,7 @@ async function main() {
           } else {
             await callGas({ action: 'engine_send_email', emailPayload });
             emailsSentCount += nonInitialEmails.length;
+            console.log(`      📩 已發送更新通知信至 ${nonInitialEmails.length} 位訂閱者`);
           }
         }
       }
@@ -1097,8 +1168,12 @@ async function main() {
         if (evs.length === 0) cards.push(toEmailCard(null, reg, null));
         else evs.forEach(ev => cards.push(toEmailCard(ev, reg, null)));
       }
-      const activeCount = cards.filter(c => c.found).length;
-      const statusTag = activeCount > 0 ? `已核實 ${activeCount} 項演出情報` : '暫未有新開騷・已啟動監察';
+
+      const upcomingCount = cards.filter(c => c.found && !c.isPast).length;
+      const pastCount = cards.filter(c => c.found && c.isPast).length;
+      let statusTag = '暫未有新開騷・已啟動監察';
+      if (upcomingCount > 0) statusTag = `已核實 ${upcomingCount} 項即將演出情報`;
+      else if (pastCount > 0) statusTag = '近期場次已結束・正監察新一輪';
 
       const emailPayload = {
         to: String(sub.email).trim().toLowerCase(),
@@ -1118,6 +1193,7 @@ async function main() {
         emailsSentCount++;
         scannedIds.push(sub.sub_id);
         canonMap[sub.sub_id] = profile.canonical_artist;
+        console.log(`   📩 已寄出首封報告至 ${emailPayload.to}（${profile.canonical_artist}）`);
       }
     }
 
@@ -1130,13 +1206,13 @@ async function main() {
   await callGas({
     action: 'engine_log_patrol',
     log: {
-      run_type: DRY_RUN ? 'DAY2_V22_TEST' : 'PATROL',
+      run_type: DRY_RUN ? 'DRY_RUN' : 'AUTO_PATROL',
       status: 'OK',
       watched_count: watchGroups.size,
       updated_count: updatedEventsCount,
       emails_sent: emailsSentCount,
       ai_engine_msg: aiSummary,
-      notes: DRY_RUN ? 'Day 2 v2.2 穩定定稿版實測' : '自動巡邏完成'
+      notes: DRY_RUN ? '手動測試模式（未發信）' : `港澳台巡邏完成（監察 ${watchGroups.size} 組）`
     }
   });
 
@@ -1153,7 +1229,7 @@ main().catch(async err => {
       await callGas({
         action: 'engine_log_patrol',
         log: {
-          run_type: DRY_RUN ? 'DAY2_V22_TEST' : 'PATROL',
+          run_type: DRY_RUN ? 'DRY_RUN' : 'AUTO_PATROL',
           status: 'ERROR',
           watched_count: 0,
           updated_count: 0,
