@@ -6,6 +6,7 @@
   <title>R!Concert | 演唱會與音樂節情報雷達</title>
   <link rel="icon" type="image/png" href="./icon.png">
   <link rel="apple-touch-icon" href="./icon.png">
+  <meta name="apple-mobile-web-app-title" content="R! Concert">
   <meta name="theme-color" content="#09090b">
   <style>
     :root {
@@ -48,17 +49,9 @@
       border-radius: 10px;
       display: flex; align-items: center; justify-content: center;
       font-weight: 900; font-size: 16px; color: #fff;
-      overflow: hidden;
       cursor: pointer;
       user-select: none;
       flex-shrink: 0;
-    }
-    .logo-box img {
-      width: 100%; height: 100%; object-fit: cover; display: block;
-    }
-    .logo-fallback {
-      display: none; width: 100%; height: 100%;
-      align-items: center; justify-content: center;
     }
     .brand-title { font-size: 19px; font-weight: 900; letter-spacing: 0.3px; display: flex; align-items: center; gap: 6px; }
     .v2-badge {
@@ -245,11 +238,8 @@
   <div class="wrap">
     <div class="header">
       <div class="brand">
-        <!-- 連按 3 下開啟後台診斷暗門 -->
-        <div id="logoTrigger" class="logo-box" title="R!Concert">
-          <img src="./icon.png" alt="R!" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
-          <span class="logo-fallback">R!</span>
-        </div>
+        <!-- 網頁顯示紅底 R!，連按 3 下開啟後台診斷暗門；iPhone 加入主畫面自動用 ./icon.png -->
+        <div id="logoTrigger" class="logo-box" title="R!Concert">R!</div>
         <div>
           <div class="brand-title">Concert <span class="v2-badge">V2</span></div>
           <div class="brand-sub">港澳台專場與音樂節情報雷達</div>
@@ -346,7 +336,7 @@
   </div>
 
   <script>
-    // ==================== ⚠️ 上傳前只需修改以下這一行 ====================
+    // ==================== ⚠️ 上傳前只需把這一行換成你的 V2 GAS /exec 網址 ====================
     const API_URL = 'https://script.google.com/macros/s/AKfycbx09zfQmQRq96jF-iezyHeGFSWCLxyRSFQPxWd38mNueH8mYNe1Cp7vZp_sadGlX0lM/exec';
     const GITHUB_ACTIONS_URL = 'https://github.com/royleung313-create/r-concert-v2/actions';
 
