@@ -1,16 +1,30 @@
-name: R!Concert V2 核對引擎 (Day 2 實測 / 正式巡邏)
+name: R!Concert V2 自動巡邏與核對引擎
 
 on:
+  # 每 2 小時單數鐘頭 25 分自動巡邏（香港時間 01:25, 03:25, 05:25... 錯開 R! News 整點排程）
+  schedule:
+    - cron: '25 1-23/2 * * *'
+
+  # 支援用戶在網頁一提交新訂閱即由 GAS 喚醒（需於 GAS 指令碼屬性設定 GITHUB_PAT）
+  repository_dispatch:
+    types: [new_subscription]
+
+  # 支援手動立即執行（可選正式發信或 DRY_RUN 測試）
   workflow_dispatch:
     inputs:
       dry_run:
-        description: '測試模式 (true = 只寫入 Google Sheet 不發信；false = 正式發信)'
+        description: '測試模式 (false = 正式發信；true = 只寫入 Google Sheet 不發信)'
         required: true
-        default: 'true'
+        default: 'false'
         type: choice
         options:
-          - 'true'
           - 'false'
+          - 'true'
+
+# 排隊保護：若定時巡邏與即時喚醒剛好重疊，會自動排隊依序執行，不會互撞或重複發信
+concurrency:
+  group: r-concert-v2-patrol
+  cancel-in-progress: false
 
 jobs:
   concert-patrol:
@@ -25,12 +39,12 @@ jobs:
         with:
           node-version: '24'
 
-      - name: 執行 R!Concert V2 港澳核心核對引擎
+      - name: 執行 R!Concert V2 港澳台核心核對引擎
         env:
           GEMINI_PRIMARY_KEY: ${{ secrets.GEMINI_PRIMARY_KEY }}
           GEMINI_BACKUP_KEY: ${{ secrets.GEMINI_BACKUP_KEY }}
           GAS_API_URL: ${{ secrets.GAS_API_URL }}
           GAS_API_SECRET: ${{ secrets.GAS_API_SECRET }}
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'true' }}
-          TARGET_REGIONS: '香港,澳門'
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          TARGET_REGIONS: '香港,澳門,台灣'
         run: node fetch_concerts.mjs
