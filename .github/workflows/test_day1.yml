@@ -1,0 +1,24 @@
+name: Day 1 地基與 API 聯網實測
+
+on:
+  workflow_dispatch:
+
+jobs:
+  day1-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 讀取程式碼
+        uses: actions/checkout@v4
+
+      - name: 啟用 Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 執行 Day 1 實測腳本
+        env:
+          GEMINI_PRIMARY_KEY: ${{ secrets.GEMINI_PRIMARY_KEY }}
+          GEMINI_BACKUP_KEY: ${{ secrets.GEMINI_BACKUP_KEY }}
+          GAS_API_URL: ${{ secrets.GAS_API_URL }}
+          GAS_API_SECRET: ${{ secrets.GAS_API_SECRET }}
+        run: node test_gemini.mjs
