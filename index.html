@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>R!Concert | 演唱會與音樂節情報雷達</title>
+  <link rel="icon" type="image/png" href="./icon.png">
+  <link rel="apple-touch-icon" href="./icon.png">
+  <meta name="theme-color" content="#09090b">
+  <style>
+    :root {
+      --bg: #09090b;
+      --card: #121215;
+      --border: #27272a;
+      --accent: #e11d48;
+      --accent-hover: #be123c;
+      --text: #f4f4f5;
+      --muted: #a1a1aa;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100%;
+      overflow-x: hidden;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    }
+    .wrap {
+      max-width: 600px;
+      margin: 0 auto;
+      padding: 16px 14px 100px 14px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .logo-box {
+      width: 40px; height: 40px;
+      background: linear-gradient(135deg, #e11d48, #9f1239);
+      border-radius: 10px;
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 900; font-size: 16px; color: #fff;
+      overflow: hidden;
+      cursor: pointer;
+      user-select: none;
+      flex-shrink: 0;
+    }
+    .logo-box img {
+      width: 100%; height: 100%; object-fit: cover; display: block;
+    }
+    .logo-fallback {
+      display: none; width: 100%; height: 100%;
+      align-items: center; justify-content: center;
+    }
+    .brand-title { font-size: 19px; font-weight: 900; letter-spacing: 0.3px; display: flex; align-items: center; gap: 6px; }
+    .v2-badge {
+      font-size: 10px; font-weight: 800; padding: 2px 6px; border-radius: 6px;
+      background: rgba(225, 29, 72, 0.2); border: 1px solid rgba(244, 63, 94, 0.45); color: #fda4af;
+    }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      background: #18181b; border: 1px solid var(--border);
+      padding: 5px 10px; border-radius: 999px;
+      font-size: 11px; color: #d4d4d8; font-weight: 600;
+    }
+    .dot { width: 8px; height: 8px; background: #10b981; border-radius: 50%; box-shadow: 0 0 8px #10b981; }
+    .tabs {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+      background: #141418; padding: 5px; border-radius: 12px;
+      border: 1px solid var(--border); margin-bottom: 16px;
+    }
+    .tab-btn {
+      background: transparent; color: var(--muted); border: none;
+      padding: 10px; border-radius: 9px; font-size: 13px; font-weight: 700;
+      cursor: pointer; transition: 0.2s;
+    }
+    .tab-btn.active { background: var(--accent); color: #fff; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px 16px;
+      margin-bottom: 18px;
+    }
+    label {
+      display: block; font-size: 12px; font-weight: 800;
+      color: #d4d4d8; margin-bottom: 8px; letter-spacing: 0.3px;
+    }
+    input[type="email"], input[type="text"] {
+      width: 100%; padding: 12px 14px; border-radius: 10px;
+      border: 1px solid #3f3f46; background: #18181b; color: #fff;
+      font-size: 15px; outline: none; margin-bottom: 6px;
+    }
+    input:focus { border-color: var(--accent); }
+    .privacy-hint { font-size: 11px; color: #71717a; margin-bottom: 16px; line-height: 1.45; }
+    .quick-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 16px 0; align-items: center; }
+    .quick-label { font-size: 11px; color: var(--muted); margin-right: 2px; }
+    .tag-chip {
+      background: #1f1f23; border: 1px solid #2e2e34; color: #e4e4e7;
+      padding: 5px 10px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      cursor: pointer;
+    }
+    .tag-chip:active { background: var(--accent); border-color: var(--accent); }
+    .region-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .toggle-all { font-size: 12px; color: #fb7185; font-weight: 700; cursor: pointer; text-decoration: none; }
+    .group-title { font-size: 11px; color: var(--muted); margin: 12px 0 6px 0; font-weight: 600; }
+    .region-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .region-grid.two-col { grid-template-columns: 1fr 1fr; }
+    .reg-btn {
+      background: #18181b; border: 1px solid #27272a; color: #e4e4e7;
+      padding: 11px 8px; border-radius: 10px; font-size: 13px; font-weight: 700;
+      text-align: center; cursor: pointer; user-select: none; transition: 0.15s;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    }
+    .reg-btn.selected {
+      background: rgba(225, 29, 72, 0.18);
+      border-color: var(--accent);
+      color: #fff;
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+    .reg-btn.disabled {
+      opacity: 0.42;
+      border-style: dashed;
+      border-color: #3f3f46;
+      color: #a1a1aa;
+      cursor: not-allowed;
+      background: #141417;
+    }
+    .soon-tag {
+      font-size: 9px; font-weight: 700; color: #a1a1aa;
+      background: #27272a; padding: 1px 6px; border-radius: 999px;
+    }
+    .submit-btn {
+      width: 100%; margin-top: 18px; padding: 14px;
+      background: linear-gradient(135deg, #f43f5e 0%, #e11d48 100%);
+      color: #fff; border: none; border-radius: 12px;
+      font-size: 15px; font-weight: 800; cursor: pointer;
+      box-shadow: 0 4px 14px rgba(225, 29, 72, 0.35);
+    }
+    .submit-btn:disabled { opacity: 0.65; cursor: wait; }
+    .msg-box {
+      display: none; margin-top: 16px; padding: 14px;
+      border-radius: 12px; font-size: 13px; line-height: 1.65;
+      white-space: pre-line; word-break: break-word;
+    }
+    .msg-box.ok { display: block !important; background: rgba(16, 185, 129, 0.12); border: 1px solid #059669; color: #d1fae5; }
+    .msg-box.err { display: block !important; background: rgba(244, 63, 94, 0.12); border: 1px solid #e11d48; color: #ffe4e6; }
+    .foot-note {
+      font-size: 11px; color: #71717a; text-align: center;
+      margin-top: 14px; line-height: 1.6;
+    }
+    .radar-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; gap: 8px; }
+    .radar-title { font-size: 14px; font-weight: 800; color: #e4e4e7; }
+    .radar-sub { font-size: 11px; color: var(--muted); text-align: right; }
+    .event-item {
+      background: #16161a; border: 1px solid #27272a; border-radius: 12px;
+      padding: 13px 14px; margin-bottom: 10px;
+    }
+    .event-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 12px; color: #fb7185; font-weight: 800; margin-bottom: 5px; flex-wrap: wrap; }
+    .badge-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .type-pill {
+      font-size: 10px; font-weight: 800; padding: 2px 6px; border-radius: 6px; color: #fff;
+    }
+    .type-solo { background: #e11d48; }
+    .type-fest { background: #7c3aed; }
+    .st-pill {
+      font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 6px;
+      background: #27272a; color: #d4d4d8;
+    }
+    .st-onsale { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+    .st-past { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
+    .event-name { font-size: 13px; font-weight: 700; color: #f4f4f5; margin-bottom: 6px; line-height: 1.45; }
+    .event-meta { font-size: 11px; color: var(--muted); line-height: 1.6; }
+    .event-link {
+      display: inline-block; margin-top: 8px; font-size: 11px; font-weight: 800;
+      color: #fbbf24; text-decoration: none; background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.4); padding: 4px 10px; border-radius: 7px;
+    }
+    .sub-item {
+      display: flex; justify-content: space-between; align-items: center;
+      background: #18181b; border: 1px solid #27272a; border-radius: 10px;
+      padding: 12px; margin-bottom: 8px; gap: 10px;
+    }
+    .unsub-btn {
+      background: rgba(244, 63, 94, 0.15); border: 1px solid #f43f5e;
+      color: #fda4af; padding: 6px 12px; border-radius: 8px;
+      font-size: 12px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+    }
+
+    /* ==================== 管理員暗門診斷面板 ==================== */
+    .modal-backdrop {
+      display: none; position: fixed; inset: 0; z-index: 9999;
+      background: rgba(0, 0, 0, 0.78); backdrop-filter: blur(4px);
+      padding: 16px; overflow-y: auto;
+    }
+    .modal-backdrop.open { display: flex; align-items: flex-start; justify-content: center; }
+    .admin-panel {
+      width: 100%; max-width: 560px; margin: 20px auto;
+      background: #121215; border: 1px solid #3f3f46; border-radius: 16px;
+      padding: 18px 16px; box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+    }
+    .admin-head {
+      display: flex; justify-content: space-between; align-items: center;
+      padding-bottom: 10px; margin-bottom: 14px; border-bottom: 1px solid #27272a;
+    }
+    .admin-title { font-size: 15px; font-weight: 900; color: #fda4af; }
+    .admin-close {
+      background: #27272a; border: none; color: #e4e4e7;
+      border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .stat-grid {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 14px;
+    }
+    .stat-box {
+      background: #18181b; border: 1px solid #27272a; border-radius: 10px; padding: 10px 12px;
+    }
+    .stat-label { font-size: 11px; color: var(--muted); }
+    .stat-val { font-size: 18px; font-weight: 900; color: #f4f4f5; margin-top: 2px; }
+    .admin-actions { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+    .admin-btn {
+      background: #1f1f23; border: 1px solid #3f3f46; color: #f4f4f5;
+      padding: 7px 12px; border-radius: 8px; font-size: 12px; font-weight: 700;
+      text-decoration: none; cursor: pointer;
+    }
+    .log-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }
+    .log-row {
+      background: #18181b; border: 1px solid #27272a; border-radius: 10px;
+      padding: 10px 12px; font-size: 11px; line-height: 1.55;
+    }
+    .log-top { display: flex; justify-content: space-between; font-weight: 800; margin-bottom: 3px; }
+    .log-ok { color: #34d399; }
+    .log-err { color: #fb7185; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="brand">
+        <!-- 連按 3 下開啟後台診斷暗門 -->
+        <div id="logoTrigger" class="logo-box" title="R!Concert">
+          <img src="./icon.png" alt="R!" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
+          <span class="logo-fallback">R!</span>
+        </div>
+        <div>
+          <div class="brand-title">Concert <span class="v2-badge">V2</span></div>
+          <div class="brand-sub">港澳台專場與音樂節情報雷達</div>
+        </div>
+      </div>
+      <div class="status-pill"><span class="dot"></span>全文核對中</div>
+    </div>
+
+    <div class="tabs">
+      <button id="tabAddBtn" class="tab-btn active" onclick="switchTab('add')">➕ 新增歌手監察</button>
+      <button id="tabManageBtn" class="tab-btn" onclick="switchTab('manage')">🔕 管理 / 取消訂閱</button>
+    </div>
+
+    <!-- 新增監察頁 -->
+    <div id="sectionAdd" class="card">
+      <label>1. 接收通知的 EMAIL</label>
+      <input type="email" id="userEmail" placeholder="請輸入你的常用 Email...">
+      <div class="privacy-hint">🔒 私隱保證：你的 Email 僅用於發送 R!Concert 演唱會通知，絕不用作任何推銷或商業用途。</div>
+
+      <label>2. 想監察的歌手 / 團體名稱（中英文或別名皆可，專場＋音樂節一併追蹤）</label>
+      <input type="text" id="artistInput" placeholder="例如：Charlie Puth、pami、湯令山、BIGBANG、周杰倫...">
+      <div class="quick-tags">
+        <span class="quick-label">熱門快選：</span>
+        <span class="tag-chip" onclick="fillArtist('Charlie Puth')">Charlie Puth</span>
+        <span class="tag-chip" onclick="fillArtist('pami')">pami</span>
+        <span class="tag-chip" onclick="fillArtist('湯令山')">湯令山</span>
+        <span class="tag-chip" onclick="fillArtist('BIGBANG')">BIGBANG</span>
+        <span class="tag-chip" onclick="fillArtist('G-Dragon')">G-Dragon</span>
+        <span class="tag-chip" onclick="fillArtist('BABYMONSTER')">BABYMONSTER</span>
+        <span class="tag-chip" onclick="fillArtist('周杰倫')">周杰倫</span>
+        <span class="tag-chip" onclick="fillArtist('陳奕迅')">陳奕迅</span>
+      </div>
+
+      <div class="region-header">
+        <label style="margin:0;">3. 選擇監察地區（可多選，Email 按地區獨立匯報）</label>
+        <span class="toggle-all" onclick="toggleAllRegions()">全選 / 取消港澳台</span>
+      </div>
+
+      <div class="group-title">📍 已開放精準核對地區（港澳台）</div>
+      <div class="region-grid">
+        <div class="reg-btn selected" data-reg="香港" onclick="toggleRegion(this)">🇭🇰 香港</div>
+        <div class="reg-btn" data-reg="澳門" onclick="toggleRegion(this)">🇲🇴 澳門</div>
+        <div class="reg-btn" data-reg="台灣" onclick="toggleRegion(this)">🇹🇼 台灣</div>
+      </div>
+
+      <div class="group-title">🔜 亞洲海外巡迴（港澳台穩定後開放）</div>
+      <div class="region-grid two-col">
+        <div class="reg-btn disabled" data-reg="日本" onclick="showComingSoon('日本')">
+          <span>🇯🇵 日本</span>
+          <span class="soon-tag">即將開放</span>
+        </div>
+        <div class="reg-btn disabled" data-reg="韓國" onclick="showComingSoon('韓國')">
+          <span>🇰🇷 韓國</span>
+          <span class="soon-tag">即將開放</span>
+        </div>
+      </div>
+
+      <button id="btnSubmit" class="submit-btn" onclick="submitSubscription()">🚀 啟動全天候演唱會監察</button>
+      <div id="subMsg" class="msg-box"></div>
+
+      <div class="foot-note">
+        ✨ 系統自動識別中英別名防撞名，並同時監察個人專場與音樂節陣容（附演出次序時間追蹤）。<br>
+        僅於「新官宣／音樂節確認」、「優先訂票詳情出爐」、「已驗證直達連結上架」或「開賣前 24 小時」發信，絕不洗版。
+      </div>
+    </div>
+
+    <!-- 管理訂閱頁 -->
+    <div id="sectionManage" class="card" style="display:none;">
+      <label>輸入登記 EMAIL 查詢或取消追蹤</label>
+      <input type="email" id="manageEmail" placeholder="請輸入你的登記 Email...">
+      <button class="submit-btn" style="margin-top:10px;" onclick="loadSubscriptions()">🔍 查詢我的監察清單</button>
+      <div id="subListContainer" style="margin-top:16px;"></div>
+    </div>
+
+    <!-- 近期雷達捕捉情報 -->
+    <div class="radar-head">
+      <div class="radar-title">📡 近期雷達核實情報</div>
+      <div id="patrolHeartbeat" class="radar-sub">載入中...</div>
+    </div>
+    <div id="recentContainer">
+      <div style="font-size:12px;color:#71717a;text-align:center;padding:20px;">載入近期核實情報中...</div>
+    </div>
+  </div>
+
+  <!-- 管理員暗門診斷面板（連按左上角 R! Icon 3 下開啟） -->
+  <div id="adminModal" class="modal-backdrop" onclick="if(event.target===this) closeAdminModal()">
+    <div class="admin-panel">
+      <div class="admin-head">
+        <div class="admin-title">🛠️ R!Concert V2 後台診斷室</div>
+        <button class="admin-close" onclick="closeAdminModal()">關閉 ✕</button>
+      </div>
+      <div id="adminContent" style="font-size:12px;color:#a1a1aa;">載入系統狀態中...</div>
+    </div>
+  </div>
+
+  <script>
+    // ==================== ⚠️ 上傳前只需修改以下這一行 ====================
+    const API_URL = 'https://script.google.com/macros/s/AKfycbx09zfQmQRq96jF-iezyHeGFSWCLxyRSFQPxWd38mNueH8mYNe1Cp7vZp_sadGlX0lM/exec';
+    const GITHUB_ACTIONS_URL = 'https://github.com/royleung313-create/r-concert-v2/actions';
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function switchTab(tab) {
+      document.getElementById('sectionAdd').style.display = (tab === 'add') ? 'block' : 'none';
+      document.getElementById('sectionManage').style.display = (tab === 'manage') ? 'block' : 'none';
+      document.getElementById('tabAddBtn').className = 'tab-btn' + (tab === 'add' ? ' active' : '');
+      document.getElementById('tabManageBtn').className = 'tab-btn' + (tab === 'manage' ? ' active' : '');
+    }
+
+    function fillArtist(name) {
+      document.getElementById('artistInput').value = name;
+    }
+
+    function toggleRegion(el) {
+      if (el.classList.contains('disabled')) return;
+      el.classList.toggle('selected');
+    }
+
+    function toggleAllRegions() {
+      const btns = document.querySelectorAll('.reg-btn:not(.disabled)');
+      const allSelected = Array.from(btns).every(b => b.classList.contains('selected'));
+      btns.forEach(b => {
+        if (allSelected) b.classList.remove('selected');
+        else b.classList.add('selected');
+      });
+    }
+
+    function showComingSoon(regionName) {
+      const msgBox = document.getElementById('subMsg');
+      showMessageBox(msgBox, false, `🔜 【${regionName}站】已預留接口，待港澳台三地運行穩定並確認準確率達標後即正式開放！`);
+    }
+
+    function showMessageBox(msgBox, isOk, text) {
+      msgBox.style.display = 'block';
+      msgBox.className = isOk ? 'msg-box ok' : 'msg-box err';
+      msgBox.textContent = text;
+      setTimeout(() => {
+        try { msgBox.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      }, 120);
+    }
+
+    async function callBackend(payload) {
+      if (!API_URL || API_URL.indexOf('https://script.google.com/') !== 0) {
+        throw new Error('尚未設定新版 V2 GAS API_URL');
+      }
+      const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      });
+      const text = await res.text();
+      return JSON.parse(text);
+    }
+
+    async function submitSubscription() {
+      if (document.activeElement) document.activeElement.blur();
+
+      const email = document.getElementById('userEmail').value.trim();
+      const artist = document.getElementById('artistInput').value.trim();
+      const selectedBtns = document.querySelectorAll('.reg-btn.selected:not(.disabled)');
+      const regions = Array.from(selectedBtns).map(b => b.getAttribute('data-reg'));
+      const msgBox = document.getElementById('subMsg');
+      const btn = document.getElementById('btnSubmit');
+
+      if (!email || email.indexOf('@') === -1) {
+        showMessageBox(msgBox, false, '⚠️ 請先輸入有效的 Email 地址！');
+        return;
+      }
+      if (!artist) {
+        showMessageBox(msgBox, false, '⚠️ 請輸入想監察的歌手或團體名稱！');
+        return;
+      }
+      if (regions.length === 0) {
+        showMessageBox(msgBox, false, '⚠️ 請至少選擇 1 個已開放的監察地區（香港 / 澳門 / 台灣）！');
+        return;
+      }
+
+      btn.disabled = true;
+      btn.innerHTML = '<span>⏳ 正在寫入追蹤清單並通知雲端核對引擎...</span>';
+      msgBox.className = 'msg-box';
+      msgBox.style.display = 'none';
+
+      try {
+        const data = await callBackend({ action: 'subscribe', email, artist, regions });
+        showMessageBox(msgBox, Boolean(data.success), data.message || '已完成登記');
+        if (data.success) {
+          document.getElementById('artistInput').value = '';
+          loadRecentEvents();
+        }
+      } catch (err) {
+        showMessageBox(msgBox, false, '❌ 連線失敗：' + (err.message || '請稍後再試'));
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '🚀 啟動全天候演唱會監察';
+      }
+    }
+
+    async function loadSubscriptions() {
+      const email = document.getElementById('manageEmail').value.trim();
+      const container = document.getElementById('subListContainer');
+      if (!email) {
+        container.innerHTML = '<div style="color:#fda4af;font-size:13px;">請輸入你的登記 Email</div>';
+        return;
+      }
+      container.innerHTML = '<div style="color:#a1a1aa;font-size:13px;">⏳ 查詢中...</div>';
+      try {
+        const data = await callBackend({ action: 'getSubscriptions', email });
+        const list = data.list || [];
+        if (list.length === 0) {
+          container.innerHTML = '<div style="color:#a1a1aa;font-size:13px;">目前沒有生效中的歌手監察紀錄。</div>';
+          return;
+        }
+        container.innerHTML = list.map(item => `
+          <div class="sub-item">
+            <div>
+              <div style="font-weight:800;font-size:14px;color:#f4f4f5;">🎤 ${escapeHtml(item.artistName)}</div>
+              <div style="font-size:11px;color:#a1a1aa;margin-top:2px;">📍 地區：${escapeHtml(item.regions)}</div>
+            </div>
+            <button class="unsub-btn" onclick="unsubscribe('${escapeHtml(email)}', '${escapeHtml(item.subId)}')">取消追蹤</button>
+          </div>
+        `).join('');
+      } catch (e) {
+        container.innerHTML = '<div style="color:#fda4af;font-size:13px;">查詢失敗，請檢查 API 設定或稍後再試。</div>';
+      }
+    }
+
+    async function unsubscribe(email, subId) {
+      try {
+        await callBackend({ action: 'unsubscribe', email, subIdOrAll: subId });
+        loadSubscriptions();
+      } catch (e) {}
+    }
+
+    function renderStatusPill(status) {
+      if (status === 'ON_SALE' || status === 'ENCORE_ON_SALE') return '<span class="st-pill st-onsale">🟢 發售中 / 抽籤</span>';
+      if (status === 'PAST_CONCERT') return '<span class="st-pill st-past">🏁 已結束</span>';
+      if (status === 'SOLD_OUT') return '<span class="st-pill">🔴 已售罄</span>';
+      return '<span class="st-pill">🟡 已官宣</span>';
+    }
+
+    async function loadRecentEvents() {
+      const container = document.getElementById('recentContainer');
+      const hb = document.getElementById('patrolHeartbeat');
+      try {
+        const res = await callBackend({ action: 'getRecent' });
+        const events = Array.isArray(res) ? res : (res.events || []);
+        if (res && res.patrolStatus) {
+          hb.textContent = res.patrolStatus.replace(/^🟢\s*/, '');
+        } else {
+          hb.textContent = '自動更新';
+        }
+
+        if (!events || events.length === 0) {
+          container.innerHTML = '<div style="font-size:12px;color:#71717a;text-align:center;padding:16px;">暫無近期核實情報</div>';
+          return;
+        }
+        container.innerHTML = events.map(ev => {
+          const isFest = ev.eventType === 'FESTIVAL';
+          const typeBadge = isFest
+            ? '<span class="type-pill type-fest">🎪 音樂節</span>'
+            : '<span class="type-pill type-solo">🎤 專場</span>';
+          const directLinkHtml = (ev.link && ev.status !== 'PAST_CONCERT')
+            ? `<a class="event-link" href="${escapeHtml(ev.link)}" target="_blank" rel="noopener">⚡ 已驗證官方直達購票頁 ➔</a>`
+            : '';
+          const setTimeLine = (isFest && ev.setTimeInfo)
+            ? `<br>⏱️ 次序：${escapeHtml(ev.setTimeInfo)}`
+            : '';
+
+          return `
+            <div class="event-item">
+              <div class="event-top">
+                <div class="badge-row">
+                  <span>${escapeHtml(ev.artist)} (${escapeHtml(ev.region)})</span>
+                  ${typeBadge}
+                  ${renderStatusPill(ev.status)}
+                </div>
+                <span style="color:#71717a;font-weight:500;">${escapeHtml((ev.updatedAt || '').slice(0, 10))}</span>
+              </div>
+              <div class="event-name">${escapeHtml(ev.title)}</div>
+              <div class="event-meta">
+                📍 場地：${escapeHtml(ev.venue || '待定')} ｜ 📅 日期：${escapeHtml(ev.dateInfo || '待定')}<br>
+                💰 票價：${escapeHtml(ev.priceInfo || '待定')}${setTimeLine}
+              </div>
+              ${directLinkHtml}
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        hb.textContent = '待連線';
+        container.innerHTML = '<div style="font-size:12px;color:#71717a;text-align:center;padding:16px;">暫未能載入情報（請確認 API_URL 已設定）</div>';
+      }
+    }
+
+    // ==================== 管理員暗門：1.5 秒內連按左上角 R! Icon 3 下 ====================
+    let logoTapCount = 0;
+    let logoTapTimer = null;
+
+    document.getElementById('logoTrigger').addEventListener('click', () => {
+      logoTapCount++;
+      clearTimeout(logoTapTimer);
+      if (logoTapCount >= 3) {
+        logoTapCount = 0;
+        openAdminModal();
+        return;
+      }
+      logoTapTimer = setTimeout(() => { logoTapCount = 0; }, 1500);
+    });
+
+    function closeAdminModal() {
+      document.getElementById('adminModal').classList.remove('open');
+    }
+
+    async function openAdminModal() {
+      document.getElementById('adminModal').classList.add('open');
+      const box = document.getElementById('adminContent');
+      box.innerHTML = '<div style="padding:20px;text-align:center;color:#a1a1aa;">⏳ 讀取後台巡邏與 AI 診斷紀錄中...</div>';
+
+      try {
+        const data = await callBackend({ action: 'getAdminDiagnostics' });
+        if (!data || !data.success) throw new Error(data?.message || '讀取失敗');
+
+        const s = data.stats || {};
+        const wakeTag = data.instantWakeEnabled
+          ? '<span style="color:#34d399;font-weight:800;">⚡ 已開啟（新訂閱 15 秒內喚醒）</span>'
+          : '<span style="color:#fbbf24;font-weight:700;">⏱️ 定時模式（每 2 小時自動巡邏）</span>';
+
+        const logsHtml = (data.recentLogs || []).length === 0
+          ? '<div style="color:#71717a;text-align:center;padding:12px;">暫無巡邏紀錄</div>'
+          : data.recentLogs.map(lg => `
+              <div class="log-row">
+                <div class="log-top">
+                  <span class="${lg.status === 'OK' ? 'log-ok' : 'log-err'}">${lg.status === 'OK' ? '🟢' : '🔴'} ${escapeHtml(lg.runType)} (${escapeHtml(lg.status)})</span>
+                  <span style="color:#a1a1aa;font-weight:500;">${escapeHtml(lg.timestamp)}</span>
+                </div>
+                <div style="color:#e4e4e7;">監察 ${lg.watchedCount} 組 ｜ 更新 ${lg.updatedCount} 項 ｜ 寄信 ${lg.emailsSent} 封</div>
+                <div style="color:#a1a1aa;">🤖 ${escapeHtml(lg.aiEngineMsg || '無紀錄')}</div>
+                ${lg.notes ? `<div style="color:#71717a;">📝 ${escapeHtml(lg.notes)}</div>` : ''}
+              </div>
+            `).join('');
+
+        box.innerHTML = `
+          <div style="font-size:11px;color:#a1a1aa;margin-bottom:10px;">
+            🕒 伺服器時間：${escapeHtml(data.serverTimeHK)}<br>
+            🚀 即時喚醒引擎：${wakeTag}
+          </div>
+          <div class="stat-grid">
+            <div class="stat-box"><div class="stat-label">生效中訂閱數</div><div class="stat-val">${s.activeSubscriptions ?? 0}</div></div>
+            <div class="stat-box"><div class="stat-label">待首次掃描</div><div class="stat-val" style="color:${(s.pendingInitialScans || 0) > 0 ? '#fbbf24' : '#34d399'};">${s.pendingInitialScans ?? 0}</div></div>
+            <div class="stat-box"><div class="stat-label">已建檔歌手數</div><div class="stat-val">${s.artistProfiles ?? 0}</div></div>
+            <div class="stat-box"><div class="stat-label">已核實活動數</div><div class="stat-val">${s.trackedEvents ?? 0}</div></div>
+          </div>
+          <div class="admin-actions">
+            <button class="admin-btn" onclick="openAdminModal()">🔄 重新整理</button>
+            <a class="admin-btn" href="${GITHUB_ACTIONS_URL}" target="_blank" rel="noopener">⚙️ 前往 GitHub Actions Log ➔</a>
+          </div>
+          <div style="font-size:12px;font-weight:800;color:#e4e4e7;margin-bottom:8px;">📋 最近 10 次後台巡邏打卡（零私隱只讀模式）</div>
+          <div class="log-list">${logsHtml}</div>
+        `;
+      } catch (err) {
+        box.innerHTML = `<div style="color:#fda4af;padding:12px;">❌ 讀取診斷失敗：${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      const params = new URLSearchParams(window.location.search);
+      const tab = params.get('tab');
+      const email = params.get('email');
+
+      if (tab === 'manage') {
+        switchTab('manage');
+        if (email) {
+          document.getElementById('manageEmail').value = email;
+          loadSubscriptions();
+        }
+      }
+      loadRecentEvents();
+    });
+  </script>
+</body>
+</html>
