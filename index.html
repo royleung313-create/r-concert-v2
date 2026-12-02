@@ -152,7 +152,7 @@
       margin-top: 14px; line-height: 1.6;
     }
     .radar-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; gap: 8px; }
-    .radar-title { font-size: 14px; font-weight: 800; color: #e4e4e7; }
+    .radar-title { font-size: 14px; font-weight: 800; color: #e4e4e7; flex-shrink: 0; }
     .radar-sub { font-size: 11px; color: var(--muted); text-align: right; }
     .event-item {
       background: #16161a; border: 1px solid #27272a; border-radius: 12px;
@@ -177,6 +177,43 @@
       display: inline-block; margin-top: 8px; font-size: 11px; font-weight: 800;
       color: #fbbf24; text-decoration: none; background: rgba(245, 158, 11, 0.14);
       border: 1px solid rgba(245, 158, 11, 0.4); padding: 4px 10px; border-radius: 7px;
+    }
+    .load-more-wrap {
+      margin-top: 12px;
+      text-align: center;
+    }
+    .load-more-btn {
+      width: 100%;
+      padding: 12px 14px;
+      background: #18181b;
+      border: 1px solid #3f3f46;
+      color: #e4e4e7;
+      border-radius: 12px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    .load-more-btn:active {
+      background: rgba(225, 29, 72, 0.18);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .load-more-done {
+      font-size: 11px;
+      color: #71717a;
+      padding: 6px 0;
+    }
+    .collapse-link {
+      display: inline-block;
+      margin-top: 8px;
+      font-size: 11px;
+      color: #a1a1aa;
+      text-decoration: underline;
+      cursor: pointer;
+      background: none;
+      border: none;
+      padding: 4px 8px;
     }
     .sub-item {
       display: flex; justify-content: space-between; align-items: center;
@@ -229,7 +266,7 @@
       background: #18181b; border: 1px solid #27272a; border-radius: 10px;
       padding: 10px 12px; font-size: 11px; line-height: 1.55;
     }
-    .log-top { display: flex; justify-content: space-between; font-weight: 800; margin-bottom: 3px; }
+    .log-top { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-weight: 800; margin-bottom: 3px; }
     .log-ok { color: #34d399; }
     .log-err { color: #fb7185; }
   </style>
@@ -259,7 +296,7 @@
       <input type="email" id="userEmail" placeholder="請輸入你的常用 Email...">
       <div class="privacy-hint">🔒 私隱保證：你的 Email 僅用於發送 R!Concert 演唱會通知，絕不用作任何推銷或商業用途。</div>
 
-      <label>2. 想監察的歌手 / 團體名稱（中英文或別名皆可，專場＋音樂節一併追蹤）</label>
+      <label>2. 想監察的歌手 / 團體名稱（輸入組合名只追蹤合體騷；輸入個人名只追蹤個人騷）</label>
       <input type="text" id="artistInput" placeholder="例如：Charlie Puth、pami、湯令山、BIGBANG、周杰倫...">
       <div class="quick-tags">
         <span class="quick-label">熱門快選：</span>
@@ -301,7 +338,7 @@
       <div id="subMsg" class="msg-box"></div>
 
       <div class="foot-note">
-        ✨ 系統自動識別中英別名防撞名，並同時監察個人專場與音樂節陣容（附演出次序時間追蹤）。<br>
+        ✨ 系統自動識別中英別名防撞名，並同時監察實體專場與音樂節陣容（附演出次序時間追蹤）。<br>
         僅於「新官宣／音樂節確認」、「優先訂票詳情出爐」、「已驗證直達連結上架」或「開賣前 24 小時」發信，絕不洗版。
       </div>
     </div>
@@ -314,7 +351,7 @@
       <div id="subListContainer" style="margin-top:16px;"></div>
     </div>
 
-    <!-- 近期雷達捕捉情報 -->
+    <!-- 近期雷達捕捉情報（方案 B：預設顯示最新 5 張 ＋ 顯示更多） -->
     <div class="radar-head">
       <div class="radar-title">📡 近期雷達核實情報</div>
       <div id="patrolHeartbeat" class="radar-sub">載入中...</div>
@@ -336,9 +373,14 @@
   </div>
 
   <script>
-    // ==================== ⚠️ 上傳前只需把這一行換成你的 V2 GAS /exec 網址 ====================
+    // ==================== ⚠️ 上傳前只需把這一行換成你原本的 V2 GAS /exec 網址 ====================
     const API_URL = 'https://script.google.com/macros/s/AKfycbx09zfQmQRq96jF-iezyHeGFSWCLxyRSFQPxWd38mNueH8mYNe1Cp7vZp_sadGlX0lM/exec';
     const GITHUB_ACTIONS_URL = 'https://github.com/royleung313-create/r-concert-v2/actions';
+
+    // 方案 B 分批載入設定：預設顯示最新 5 張，每次按「顯示更多」多展開 5 張
+    const RECENT_PAGE_SIZE = 5;
+    let cachedRecentEvents = [];
+    let visibleRecentCount = RECENT_PAGE_SIZE;
 
     function escapeHtml(str) {
       return String(str || '')
@@ -486,6 +528,79 @@
       return '<span class="st-pill">🟡 已官宣</span>';
     }
 
+    function renderRecentEventsList() {
+      const container = document.getElementById('recentContainer');
+      if (!cachedRecentEvents || cachedRecentEvents.length === 0) {
+        container.innerHTML = '<div style="font-size:12px;color:#71717a;text-align:center;padding:16px;">暫無近期核實情報</div>';
+        return;
+      }
+
+      const slice = cachedRecentEvents.slice(0, visibleRecentCount);
+      const cardsHtml = slice.map(ev => {
+        const isFest = ev.eventType === 'FESTIVAL';
+        const typeBadge = isFest
+          ? '<span class="type-pill type-fest">🎪 音樂節</span>'
+          : '<span class="type-pill type-solo">🎤 專場</span>';
+        const directLinkHtml = (ev.link && ev.status !== 'PAST_CONCERT')
+          ? `<a class="event-link" href="${escapeHtml(ev.link)}" target="_blank" rel="noopener">⚡ 已驗證官方直達購票頁 ➔</a>`
+          : '';
+        const setTimeLine = (isFest && ev.setTimeInfo)
+          ? `<br>⏱️ 次序：${escapeHtml(ev.setTimeInfo)}`
+          : '';
+
+        return `
+          <div class="event-item">
+            <div class="event-top">
+              <div class="badge-row">
+                <span>${escapeHtml(ev.artist)} (${escapeHtml(ev.region)})</span>
+                ${typeBadge}
+                ${renderStatusPill(ev.status)}
+              </div>
+              <span style="color:#71717a;font-weight:500;">${escapeHtml((ev.updatedAt || '').slice(0, 10))}</span>
+            </div>
+            <div class="event-name">${escapeHtml(ev.title)}</div>
+            <div class="event-meta">
+              📍 場地：${escapeHtml(ev.venue || '待定')} ｜ 📅 日期：${escapeHtml(ev.dateInfo || '待定')}<br>
+              💰 票價：${escapeHtml(ev.priceInfo || '待定')}${setTimeLine}
+            </div>
+            ${directLinkHtml}
+          </div>
+        `;
+      }).join('');
+
+      const remaining = cachedRecentEvents.length - visibleRecentCount;
+      let footerHtml = '';
+      if (remaining > 0) {
+        footerHtml = `
+          <div class="load-more-wrap">
+            <button class="load-more-btn" onclick="showMoreRecentEvents()">⬇️ 顯示更多情報（尚餘 ${remaining} 項）</button>
+          </div>
+        `;
+      } else if (cachedRecentEvents.length > RECENT_PAGE_SIZE) {
+        footerHtml = `
+          <div class="load-more-wrap">
+            <div class="load-more-done">已顯示全部 ${cachedRecentEvents.length} 項近期核實情報</div>
+            <button class="collapse-link" onclick="collapseRecentEvents()">▲ 收起至最新 ${RECENT_PAGE_SIZE} 項</button>
+          </div>
+        `;
+      }
+
+      container.innerHTML = cardsHtml + footerHtml;
+    }
+
+    function showMoreRecentEvents() {
+      visibleRecentCount += RECENT_PAGE_SIZE;
+      renderRecentEventsList();
+    }
+
+    function collapseRecentEvents() {
+      visibleRecentCount = RECENT_PAGE_SIZE;
+      renderRecentEventsList();
+      try {
+        document.querySelector('.radar-head').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (e) {}
+    }
+
     async function loadRecentEvents() {
       const container = document.getElementById('recentContainer');
       const hb = document.getElementById('patrolHeartbeat');
@@ -497,42 +612,9 @@
         } else {
           hb.textContent = '自動更新';
         }
-
-        if (!events || events.length === 0) {
-          container.innerHTML = '<div style="font-size:12px;color:#71717a;text-align:center;padding:16px;">暫無近期核實情報</div>';
-          return;
-        }
-        container.innerHTML = events.map(ev => {
-          const isFest = ev.eventType === 'FESTIVAL';
-          const typeBadge = isFest
-            ? '<span class="type-pill type-fest">🎪 音樂節</span>'
-            : '<span class="type-pill type-solo">🎤 專場</span>';
-          const directLinkHtml = (ev.link && ev.status !== 'PAST_CONCERT')
-            ? `<a class="event-link" href="${escapeHtml(ev.link)}" target="_blank" rel="noopener">⚡ 已驗證官方直達購票頁 ➔</a>`
-            : '';
-          const setTimeLine = (isFest && ev.setTimeInfo)
-            ? `<br>⏱️ 次序：${escapeHtml(ev.setTimeInfo)}`
-            : '';
-
-          return `
-            <div class="event-item">
-              <div class="event-top">
-                <div class="badge-row">
-                  <span>${escapeHtml(ev.artist)} (${escapeHtml(ev.region)})</span>
-                  ${typeBadge}
-                  ${renderStatusPill(ev.status)}
-                </div>
-                <span style="color:#71717a;font-weight:500;">${escapeHtml((ev.updatedAt || '').slice(0, 10))}</span>
-              </div>
-              <div class="event-name">${escapeHtml(ev.title)}</div>
-              <div class="event-meta">
-                📍 場地：${escapeHtml(ev.venue || '待定')} ｜ 📅 日期：${escapeHtml(ev.dateInfo || '待定')}<br>
-                💰 票價：${escapeHtml(ev.priceInfo || '待定')}${setTimeLine}
-              </div>
-              ${directLinkHtml}
-            </div>
-          `;
-        }).join('');
+        cachedRecentEvents = events;
+        visibleRecentCount = RECENT_PAGE_SIZE;
+        renderRecentEventsList();
       } catch (e) {
         hb.textContent = '待連線';
         container.innerHTML = '<div style="font-size:12px;color:#71717a;text-align:center;padding:16px;">暫未能載入情報（請確認 API_URL 已設定）</div>';
@@ -570,7 +652,7 @@
         const s = data.stats || {};
         const wakeTag = data.instantWakeEnabled
           ? '<span style="color:#34d399;font-weight:800;">⚡ 已開啟（新訂閱 15 秒內喚醒）</span>'
-          : '<span style="color:#fbbf24;font-weight:700;">⏱️ 定時模式（每 2 小時自動巡邏）</span>';
+          : '<span style="color:#fbbf24;font-weight:700;">⏱️ 定時模式（日間每 2 小時自動巡邏）</span>';
 
         const logsHtml = (data.recentLogs || []).length === 0
           ? '<div style="color:#71717a;text-align:center;padding:12px;">暫無巡邏紀錄</div>'
@@ -601,7 +683,7 @@
             <button class="admin-btn" onclick="openAdminModal()">🔄 重新整理</button>
             <a class="admin-btn" href="${GITHUB_ACTIONS_URL}" target="_blank" rel="noopener">⚙️ 前往 GitHub Actions Log ➔</a>
           </div>
-          <div style="font-size:12px;font-weight:800;color:#e4e4e7;margin-bottom:8px;">📋 最近 10 次後台巡邏打卡（零私隱只讀模式）</div>
+          <div style="font-size:12px;font-weight:800;color:#e4e4e7;margin-bottom:8px;">📋 最近 10 次後台巡邏打卡（私隱保護・只讀狀態）</div>
           <div class="log-list">${logsHtml}</div>
         `;
       } catch (err) {
