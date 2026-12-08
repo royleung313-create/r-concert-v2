@@ -1,19 +1,19 @@
 /**
- * R!Concert V2 — 港澳台三地核心核對引擎 (v2.5 購票頁實測防呆強化版)
+ * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6 精準防誤報強化版)
  * --------------------------------------------------------------------
- * v2.5 核心升級（針對實測捉出的跨站／已完結錯 Link 徹底根治）：
- * 1. 購票頁內容實測驗證（inspectAndVerifyOfficialTicketUrl）：
- *    驗證每個候選購票連結時，同步讀取網頁 <title> 與正文摘要，不再只查 404。
- * 2. 三層硬攔截錯頁機制：
- *    - 狀態攔截：購票頁內出現「已完結／活動已結束／售票已結束／Event Ended」直接淘汰；
- *      若場次無有效優先訂票，亦自動拒收 priority.cityline.com 過期優先頁。
- *    - 跨區攔截：目標地區與購票頁場館／站點不符（例：澳門站抓到「香港站／香港體育館」），直接淘汰；
- *      同時過濾不屬於該地區的售票網域名。
- *    - 平台一致核對：若該場次已明確列出官方售票網（例：金光票務、大麥、Trip.com），
- *      自動拒收無關平台（例：Cityline）的誤抓連結。
- * 3. 候選清單附帶頁面真實標題與摘要：交給 AI 交叉核對時不再只給裸網址，大幅提升跨站分辨準確度。
- * 4. 完整繼承 v2.4 穩定防線：三層封殺展覽／電影／商場舖位、團體與個人嚴格分家、
- *    布林值 has_active_presale 根治優先訂票誤觸發、快達票新舊 projectId 取新防呆、雙 Key 秒切。
+ * v2.6 核心升級（針對實測觀察的 3 項邊界狀況全數根治）：
+ * 1. 音樂節結束日鎖定「目標歌手實際演出日」：
+ *    要求 AI 填寫音樂節的 event_start_iso / event_end_iso 時，優先以該歌手實際登場日期為準
+ *    （例：Clockenflap 為 12/4–6，Pami 於 12/5 演出，則結束日鎖定 12/5），
+ *    避免歌手唱完翌日才因音樂節未完而補發「出場時段已公布」通知。
+ * 2. 已售罄場次 (SOLD_OUT) 禁止補發直達購票頁通知：
+ *    一早賣晒飛的場次不再觸發 DIRECT_LINK / PRESALE / 24H 倒數提醒。
+ * 3. 過期賣飛防呆守衛（專治快達票等動態網頁下架死 Link）：
+ *    針對 SPA 動態購票頁（伺服器永遠回傳 200 OK 但畫面顯示「沒有找到相關內容」），
+ *    若該場次公售或優先開賣／結束日期已過去超過 14 日（非最新加場 ENCORE_ON_SALE），
+ *    就算事後才撈到舊連結亦不再補發 DIRECT_LINK 通知。
+ * 4. 完整繼承 v2.5 防線：購票頁實測預讀、跨區與售票平台一致攔截、三層封殺展覽／電影／商場舖位、
+ *    團體與個人嚴格分家、has_active_presale 布林值守衛、快達票新舊 projectId 取新、雙 Key 秒切。
  */
 
 const PRIMARY_KEY = (process.env.GEMINI_PRIMARY_KEY || '').trim();
@@ -168,7 +168,7 @@ const NON_LIVE_TITLE_REGEX = /展覽|媒體展|特展|藝術展|紀念展|攝影
 const NON_LIVE_VENUE_REGEX = /舖位|號舖|商舖|商店|戲院|影城|cinema|emperor cinemas|broadway circuit|mcl\s|pop-up/i;
 
 // 購票頁「已完結／已結束」狀態攔截（直接淘汰過期舊頁）
-const TICKET_PAGE_ENDED_REGEX = /已完結|活動已結束|演出已結束|售票已結束|優先訂票已結束|已結束發售|已截止登記|event\s*(?:has\s*)?ended|past\s*event|booking\s*(?:has\s*)?closed/i;
+const TICKET_PAGE_ENDED_REGEX = /已完結|活動已結束|演出已結束|售票已結束|優先訂票已結束|已結束發售|已截止登記|沒有找到相關內容|event\s*(?:has\s*)?ended|past\s*event|booking\s*(?:has\s*)?closed/i;
 
 // 優先訂票否定詞硬攔截（配合 has_active_presale 雙重保險）
 const NO_PRESALE_EXACT_REGEX = /^(待定|無|沒有|無需|不設|不適用|暫無|略|n\/a|none|-|—)$/i;
@@ -324,12 +324,29 @@ function extractOfficialUrlsFromHtml(html, baseUrl = '') {
 }
 
 /**
- * v2.5 購票頁內容實測驗證器（不再只檢查 404）：
- * 1. 檢查網域是否支援目標地區（例：urbtix 不可用於澳門、tixcraft 不可用於香港）
- * 2. 實地讀取購票頁 <title> 與開頭內文
- * 3. 若頁內明確出現「已完結／活動已結束／Event Ended」，直接淘汰
- * 4. 若頁內出現他區強地標／站名（例：查澳門卻見「香港站／香港體育館」），且無目標地區字眼，直接淘汰
- * 5. 回傳 { ok, url, platformId, pageTitle, pageSnippet } 供 AI 與後置平台核對使用
+ * 解析中文或數字日期文字（如「2026年9月22日」、「2026-09-22」、「2026/9/22」），
+ * 回傳所有合法日期的時間戳陣列（HKT 23:59:59）。
+ */
+function extractDateTimestampsFromText(text) {
+  const s = String(text || '');
+  const results = [];
+  const pad = n => String(n).padStart(2, '0');
+
+  // 2026年9月22日
+  for (const m of s.matchAll(/(202[5-9])\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/g)) {
+    const ms = Date.parse(`${m[1]}-${pad(m[2])}-${pad(m[3])}T23:59:59+08:00`);
+    if (!isNaN(ms)) results.push(ms);
+  }
+  // 2026-09-22 或 2026/09/22
+  for (const m of s.matchAll(/(202[5-9])[-\/](\d{1,2})[-\/](\d{1,2})/g)) {
+    const ms = Date.parse(`${m[1]}-${pad(m[2])}-${pad(m[3])}T23:59:59+08:00`);
+    if (!isNaN(ms)) results.push(ms);
+  }
+  return results;
+}
+
+/**
+ * v2.5/v2.6 購票頁內容實測驗證器（不再只檢查 404）：
  */
 async function inspectAndVerifyOfficialTicketUrl(url, targetRegion) {
   if (!isOfficialDeepTicketUrl(url)) return { ok: false, reason: '非官方深層購票網址' };
@@ -357,9 +374,9 @@ async function inspectAndVerifyOfficialTicketUrl(url, targetRegion) {
     const bodyText = stripHtml(html).slice(0, 1200);
     const inspectText = `${pageTitle} ${bodyText}`.trim();
 
-    // 1. 狀態攔截：過期／已完結之購票頁直接淘汰
+    // 1. 狀態攔截：過期／已完結／找不到內容之購票頁直接淘汰
     if (inspectText.length >= 20 && TICKET_PAGE_ENDED_REGEX.test(inspectText)) {
-      return { ok: false, reason: `購票頁顯示已完結／已結束（${pageTitle || url.slice(0, 60)}）` };
+      return { ok: false, reason: `購票頁顯示已完結／無相關內容（${pageTitle || url.slice(0, 60)}）` };
     }
 
     // 2. 跨區攔截：若購票頁寫明其他地區站點／場館，且完全沒出現目標地區，直接淘汰
@@ -390,7 +407,6 @@ async function inspectAndVerifyOfficialTicketUrl(url, targetRegion) {
       pageSnippet: snippet
     };
   } catch {
-    // 連線受限或 WAF 擋爬時，若平台支援該地區仍保留給 AI 搭配新聞核對
     return {
       ok: true,
       url,
@@ -402,8 +418,7 @@ async function inspectAndVerifyOfficialTicketUrl(url, targetRegion) {
 }
 
 /**
- * v2.5 後置平台一致性守衛：
- * 防止新聞側欄或舊站回顧殘留的跨平台連結被硬塞進場次（例：澳門站明明寫明金光票務/大麥/Trip.com，卻塞進 Cityline 連結）
+ * v2.5/v2.6 後置平台一致性守衛
  */
 function isDirectUrlConsistentWithEvent(directUrl, ev, region, inspectedMeta) {
   if (!directUrl) return false;
@@ -422,10 +437,9 @@ function isDirectUrlConsistentWithEvent(directUrl, ev, region, inspectedMeta) {
     return false;
   }
 
-  // 主辦方官網（Live Nation / Clockenflap / WestK / Weverse）不受售票商名稱限制
+  // 主辦方官網不受售票商名稱限制
   if (urlPf.isOrganizer) return true;
 
-  // 從該場次的售票說明文字找出所有明確提到的官方售票網
   const saleText = `${ev.presale_text || ''} ${ev.public_sale_text || ''}`.toLowerCase();
   const statedVendorPids = [];
   for (const [pid, pf] of Object.entries(PLATFORM_CATALOG)) {
@@ -433,13 +447,11 @@ function isDirectUrlConsistentWithEvent(directUrl, ev, region, inspectedMeta) {
     if (pf.keywords.some(k => saleText.includes(k))) statedVendorPids.push(pid);
   }
 
-  // 若場次已明確列出售票商（例：金光票務、大麥、Trip.com），但連結屬於名單外的另一個售票商（例：Cityline），即攔截
   if (statedVendorPids.length > 0 && !statedVendorPids.includes(urlPid)) {
     console.log(`      🚫 [售票平台不一致攔截] 場次售票網為 [${statedVendorPids.join(',')}]，捨棄無關平台連結 (${urlPid})：${directUrl}`);
     return false;
   }
 
-  // 最後把關：若已成功讀到購票頁內文，再次確認非他區強地標
   const pageInfoText = `${inspectedMeta?.pageTitle || ''} ${inspectedMeta?.pageSnippet || ''}`;
   if (pageInfoText.length >= 25 && REGION_PAGE_MARKERS[region]) {
     const hasTarget = REGION_PAGE_MARKERS[region].any.test(pageInfoText);
@@ -475,6 +487,19 @@ function parseJsonLenient(rawText) {
 function enforceDateStatusGuard(ev) {
   let endMs = ev.event_end_iso ? Date.parse(ev.event_end_iso) : NaN;
   let startMs = ev.event_start_iso ? Date.parse(ev.event_start_iso) : NaN;
+
+  // 針對音樂節：若 AI 未填好 event_end_iso，但 set_time_info 有該歌手明確演出日期，優先採用歌手演出日
+  if (isNaN(endMs) && ev.event_type === 'FESTIVAL' && ev.set_time_info) {
+    const setDates = extractDateTimestampsFromText(ev.set_time_info);
+    if (setDates.length > 0) {
+      endMs = Math.max(...setDates);
+      ev.event_end_iso = new Date(endMs).toISOString();
+      if (isNaN(startMs)) {
+        startMs = Math.min(...setDates);
+        ev.event_start_iso = new Date(startMs).toISOString();
+      }
+    }
+  }
 
   if (isNaN(endMs) && ev.event_date_text) {
     const yMatch = ev.event_date_text.match(/(202[5-9])\s*年/);
@@ -906,7 +931,6 @@ async function investigateArtistInRegion(profile, region) {
   const allNews = [...gTicket, ...gFest, ...gMain];
   const deep = await decodeAndDeepFetchArticles(allNews, mainTerms, 6);
 
-  // v2.5：逐一實測讀取候選購票頁，踢走已完結頁與跨區錯頁，並保留頁面標題與摘要
   const verifiedTicketEntries = [];
   const inspectedMap = new Map();
   for (const u of deep.harvestedOfficialUrls.slice(0, 10)) {
@@ -950,7 +974,6 @@ async function investigateArtistInRegion(profile, region) {
     `[真實網頁全文${idx + 1}] 標題：${p.title}\n來源網址：${p.url}\n內文摘錄：\n${p.excerpt}`
   ).join('\n\n---\n\n');
 
-  // v2.5：連同購票頁真實標題與摘要一併交給 AI 核對，杜絕盲選裸網址
   const ticketUrlsBlock = verifiedTicketEntries.length > 0
     ? verifiedTicketEntries.map((item, i) =>
         `  ${i + 1}. 網址：${item.url}\n     頁面標題：${item.pageTitle}\n     頁面摘錄：${item.pageSnippet}`
@@ -987,19 +1010,20 @@ async function investigateArtistInRegion(profile, region) {
    - 只有當該場次**確實設有優先／率先預購訂票機制**（如信用卡優先、會員優先、主辦優先），且**該優先訂票尚未結束**（優先結束日 >= ${todayInfo.isoDate}，或剛宣布即將開放優先訂票）時，才填 true！
    - 若該場次「無優先訂票」、「不適用」、「全數抽籤」、「直接公開發售」、「待定／未公布」、或所有優先期均已於今天（${todayInfo.isoDate}）之前結束，一律填 **false**！
    - 若沒有優先訂票，presale_text 請統一填「無優先訂票」；若尚未公布請填「待定」。
-7. **音樂節演出次序時間 (set_time_info)**：
+7. **音樂節演出次序時間 (set_time_info) 與結束日期鐵律（v2.6 重點）**：
    - 若 event_type 為 "FESTIVAL"，全文有寫具體出場日期、舞台或時段就準確填寫；未見則填「官方尚未公布具體出場時間（通常開騷前 1–2 週公布）」。若為 "SOLO" 填 ""。
+   - **極重要**：若 event_type 為 "FESTIVAL" 且已明確知道目標歌手只於其中特定日子演出（例：音樂節為 12 月 4 至 6 日，而該歌手於 12 月 5 日演出），**event_start_iso 與 event_end_iso 必須填寫「該歌手實際演出當日」**（例：2026-12-05T00:00:00+08:00 至 2026-12-05T23:59:59+08:00），不要填成整個音樂節的最後一日！只有未知歌手具體哪天演出時，才填整個音樂節的起訖日期。
 8. **機器時間 ISO (+08:00)**：凡有明確年月日（及鐘數）的演出開始日、結束日、優先開賣日、公開發售日，輸出標準 ISO（例："2026-12-04T00:00:00+08:00"）；無明確日期填 ""。
 9. **已驗證官方直達連結 (verified_direct_url) 嚴格配對規則**：
    - 只能從下方【已通過實測之官方購票專頁候選清單】挑選，且必須同時核對「頁面標題」、「頁面摘錄」、「售票網平台」與「地區」完全吻合該場次！
    - 若該場次於金光票務／大麥／Trip.com 發售，絕不可亂選 Cityline 或其他平台連結；亦絕不可選用其他地區站點（例：澳門站選到香港站）或已完結之舊場次連結！
    - 寧缺勿濫：沒有 100% 吻合該場次與地區的候選連結時，一律填 ""，嚴禁自編網址或填新聞連結！
 10. **狀態 status 定義（嚴格對照今天 ${todayInfo.isoDate}）**：
-   - 只有當演出結束日期 **嚴格早於 ${todayInfo.isoDate}** 時才可填 "PAST_CONCERT"。
+   - 只有當演出結束日期（音樂節以歌手實際演出日為準）**嚴格早於 ${todayInfo.isoDate}** 時才可填 "PAST_CONCERT"。
    - "ENCORE_ON_SALE"：最新宣布加場或加推門票
-   - "ON_SALE"：已開賣發售中、正在抽籤登記、或已公布確切開賣日期時間（且演出未結束）
+   - "SOLD_OUT"：未演出但門票已明確全數售罄／搶購一空／賣晒（即使未來才開騷，只要所有場次門票已售罄就必須填 "SOLD_OUT"）
+   - "ON_SALE"：已開賣發售中、正在抽籤登記、或已公布確切開賣日期時間（且演出未結束、未售罄）
    - "ANNOUNCED"：已官宣開騷或參演音樂節，但具體賣飛日期仍未公布
-   - "SOLD_OUT"：未演出但門票已明確全數售罄
 
 【已通過實測之官方購票專頁候選清單】：
 ${ticketUrlsBlock}
@@ -1019,8 +1043,8 @@ ${uniqueNewsSummary.join('\n')}
       "event_title": "官方演唱會或音樂節正式名稱",
       "venue": "具體場館名稱 或 待定",
       "event_date_text": "具體演出年月日、星期、時間及場數 或 待定",
-      "event_start_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
-      "event_end_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串",
+      "event_start_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串（音樂節優先填目標歌手實際演出日）",
+      "event_end_iso": "YYYY-MM-DDTHH:mm:ss+08:00 或 空字串（音樂節優先填目標歌手實際演出日）",
       "set_time_info": "音樂節具體出場日期/舞台/時段 或 空字串",
       "price_info": "由高至低完整列出所有票價等級 或 待定",
       "has_active_presale": false,
@@ -1043,13 +1067,11 @@ ${uniqueNewsSummary.join('\n')}
   for (const ev of rawEvents) {
     if (!ev || !ev.event_title) continue;
 
-    // 程式層硬攔截：非現場演出（展覽／電影／商場舖位）直接踢走
     if (isNonLiveEvent(ev)) {
       console.log(`      🚫 [非現場演出攔截] 已過濾：${ev.event_title}（場地：${ev.venue || '未知'}）`);
       continue;
     }
 
-    // 嚴格驗證 AI 選出的直達連結：必須存在於已實測通過清單內，並通過平台一致性守衛
     let directUrl = String(ev.verified_direct_url || '').trim();
     if (directUrl && !verifiedTicketUrls.includes(directUrl)) {
       console.log(`      🚫 [非候選清單攔截] AI 回傳未經實測之連結，已捨棄：${directUrl}`);
@@ -1178,6 +1200,43 @@ function isRealActivePresale(ev) {
   return true;
 }
 
+/**
+ * v2.6 過期賣飛防呆守衛（專治已賣晒或開賣多時後才撈到動態死 Link 的誤補發）：
+ * - 已售罄 (SOLD_OUT) -> 禁止補發 DIRECT_LINK
+ * - 若屬最新加場 (ENCORE_ON_SALE) -> 允許補發
+ * - 若公售／優先售票日期已過去超過 14 日 -> 禁止事後補發 DIRECT_LINK
+ */
+function isStaleOrSoldOutForDirectLink(ev) {
+  if (ev.status === 'SOLD_OUT' || ev.status === 'PAST_CONCERT') return true;
+  if (ev.status === 'ENCORE_ON_SALE') return false;
+
+  const FOURTEEN_DAYS_MS = 14 * 24 * 3600 * 1000;
+  const nowMs = Date.now();
+  const saleTimestamps = [];
+
+  if (ev.public_sale_start_iso) {
+    const ms = Date.parse(ev.public_sale_start_iso);
+    if (!isNaN(ms)) saleTimestamps.push(ms);
+  }
+  if (ev.presale_start_iso) {
+    const ms = Date.parse(ev.presale_start_iso);
+    if (!isNaN(ms)) saleTimestamps.push(ms);
+  }
+
+  // 同時從文字欄擷取明確年份之售票／結束日期（例：「會員優先搶飛已於2026年9月22日結束」）
+  saleTimestamps.push(...extractDateTimestampsFromText(ev.public_sale_text));
+  saleTimestamps.push(...extractDateTimestampsFromText(ev.presale_text));
+
+  if (saleTimestamps.length > 0) {
+    const latestSaleMs = Math.max(...saleTimestamps);
+    if (nowMs - latestSaleMs > FOURTEEN_DAYS_MS) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function evaluateNotificationTriggers(newEv, oldEv) {
   const prevFlags = new Set(String(oldEv?.notified_flags || '').split(',').map(s => s.trim()).filter(Boolean));
   const triggers = [];
@@ -1189,18 +1248,27 @@ function evaluateNotificationTriggers(newEv, oldEv) {
   if (!prevFlags.has('ANNOUNCED')) {
     triggers.push({ flag: 'ANNOUNCED', badge: newEv.event_type === 'FESTIVAL' ? '🎪 音樂節參演陣容確認' : '📢 新演唱會官宣確認', color: '#10b981' });
   }
-  if (isRealActivePresale(newEv) && !prevFlags.has('PRESALE')) {
-    triggers.push({ flag: 'PRESALE', badge: '💳 優先訂票詳情出爐', color: '#f59e0b' });
+
+  // 已售罄場次不再觸發優先訂票、直達購票頁與 24 小時開賣倒數
+  if (newEv.status !== 'SOLD_OUT') {
+    if (isRealActivePresale(newEv) && !prevFlags.has('PRESALE')) {
+      triggers.push({ flag: 'PRESALE', badge: '💳 優先訂票詳情出爐', color: '#f59e0b' });
+    }
+    if (newEv.verified_direct_url && !prevFlags.has('DIRECT_LINK')) {
+      if (isStaleOrSoldOutForDirectLink(newEv)) {
+        console.log(`      🛡️ [v2.6 過期賣飛防呆] 售票已過去逾 14 日或已售罄，略過補發 DIRECT_LINK 通知：${newEv.event_title}`);
+      } else {
+        triggers.push({ flag: 'DIRECT_LINK', badge: '⚡ 已驗證官方直達購票頁上架', color: '#f59e0b' });
+      }
+    }
+    if (isWithinNext24Hours(newEv.presale_start_iso) && !prevFlags.has('REMIND_24H_PRESALE')) {
+      triggers.push({ flag: 'REMIND_24H_PRESALE', badge: '⏰ 最後倒數！優先訂票將於 24 小時內開賣', color: '#e11d48' });
+    }
+    if (isWithinNext24Hours(newEv.public_sale_start_iso) && !prevFlags.has('REMIND_24H_PUBLIC')) {
+      triggers.push({ flag: 'REMIND_24H_PUBLIC', badge: '⏰ 最後倒數！公開發售將於 24 小時內開賣', color: '#e11d48' });
+    }
   }
-  if (newEv.verified_direct_url && !prevFlags.has('DIRECT_LINK')) {
-    triggers.push({ flag: 'DIRECT_LINK', badge: '⚡ 已驗證官方直達購票頁上架', color: '#f59e0b' });
-  }
-  if (isWithinNext24Hours(newEv.presale_start_iso) && !prevFlags.has('REMIND_24H_PRESALE')) {
-    triggers.push({ flag: 'REMIND_24H_PRESALE', badge: '⏰ 最後倒數！優先訂票將於 24 小時內開賣', color: '#e11d48' });
-  }
-  if (isWithinNext24Hours(newEv.public_sale_start_iso) && !prevFlags.has('REMIND_24H_PUBLIC')) {
-    triggers.push({ flag: 'REMIND_24H_PUBLIC', badge: '⏰ 最後倒數！公開發售將於 24 小時內開賣', color: '#e11d48' });
-  }
+
   if (
     newEv.event_type === 'FESTIVAL' &&
     newEv.set_time_info &&
@@ -1240,7 +1308,7 @@ function toEmailCard(ev, region, trigger) {
     presaleStr: ev.presale_text,
     publicSaleStr: ev.public_sale_text,
     priceInfo: ev.price_info,
-    verifiedDirectUrl: isPast ? '' : ev.verified_direct_url,
+    verifiedDirectUrl: (isPast || isSoldOut) ? '' : ev.verified_direct_url,
     platforms: ev.platforms,
     sourceUrls: ev.source_urls
   };
@@ -1250,7 +1318,7 @@ function toEmailCard(ev, region, trigger) {
 async function main() {
   const todayInfo = getTodayHKInfo();
   console.log('==============================================================');
-  console.log(`🚀 R!Concert V2 核對引擎 v2.5｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
+  console.log(`🚀 R!Concert V2 核對引擎 v2.6｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
   console.log(`🌏 本次涵蓋地區：${ALLOWED_REGIONS.join('、')}｜香港時間：${todayInfo.display}`);
   console.log('==============================================================\n');
 
@@ -1276,7 +1344,7 @@ async function main() {
         updated_count: 0,
         emails_sent: 0,
         ai_engine_msg: '待命中（目前無生效訂閱）',
-        notes: 'v2.5 巡邏正常完成'
+        notes: 'v2.6 巡邏正常完成'
       }
     });
     return;
@@ -1331,7 +1399,6 @@ async function main() {
         const oldEv = findExistingEvent(ev, existingEvents);
         if (oldEv) {
           ev.event_id = String(oldEv.event_id);
-          // 只有當舊連結同樣通過平台一致檢查時才繼承（避免舊錯 Link 死灰復燃）
           const oldValidUrl = isDirectUrlConsistentWithEvent(oldEv.verified_direct_url, ev, region, null)
             ? oldEv.verified_direct_url
             : '';
@@ -1369,7 +1436,7 @@ async function main() {
             artistName: profile.canonical_artist,
             identityNote: profile.identity_note,
             regionSummaryText: region,
-            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.5 實測核對＋跨站防呆）`,
+            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6 實測核對＋防誤報守衛）`,
             cards: [toEmailCard(ev, region, topTrigger)]
           };
 
@@ -1417,7 +1484,7 @@ async function main() {
         artistName: profile.canonical_artist,
         identityNote: profile.identity_note,
         regionSummaryText: regions.join('、'),
-        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.5 全文交叉核對）`,
+        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6 全文交叉核對）`,
         cards
       };
 
@@ -1447,7 +1514,7 @@ async function main() {
       updated_count: updatedEventsCount,
       emails_sent: emailsSentCount,
       ai_engine_msg: aiSummary,
-      notes: DRY_RUN ? 'v2.5 手動測試模式（未發信）' : `v2.5 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
+      notes: DRY_RUN ? 'v2.6 手動測試模式（未發信）' : `v2.6 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
     }
   });
 
