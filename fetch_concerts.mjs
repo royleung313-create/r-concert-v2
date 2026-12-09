@@ -1,16 +1,21 @@
 /**
- * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.1 公開倉庫私隱強化版)
+ * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.2 排序優化＋防漏報除錯版)
  * --------------------------------------------------------------------
- * v2.6.1 私隱升級（專為 Public 倉庫享無限 Actions 分鐘同時保護電郵私隱）：
- * - 新增 maskEmail() 電郵遮罩函式：凡於 GitHub Actions Log 印出首次訂閱報告收件人時，
- *   一律自動遮蔽為「首字***@網域」（例：r***@gmail.com），不影響寄信給真實電郵。
- *
- * 完整繼承 v2.6 / v2.5 防線：
- * 1. 音樂節結束日鎖定「目標歌手實際演出日」，避免歌手唱完翌日才補發出場時段通知。
- * 2. 已售罄場次 (SOLD_OUT) 禁止補發直達購票頁／優先／24H 倒數提醒。
- * 3. 過期賣飛防呆守衛：公售或優先日期已過去超過 14 日（非加場）不再補發 DIRECT_LINK。
- * 4. 購票頁內容實測預讀、跨區與售票平台一致攔截、三層封殺展覽／電影／商場舖位、
- *    團體與個人嚴格分家、has_active_presale 布林值守衛、快達票新舊 projectId 取新、雙 Key 秒切。
+ * v2.6.2 更新重點（不動核心搜證邏輯，專注體驗優化與潛在 Bug 修復）：
+ * 1. Email 情報卡強制排序（解決舊場次佔據開信頂部問題）：
+ *    首封確認報告依序置頂「加場發售 → 發售中 → 已官宣 → 已售罄 → 監察中」，
+ *    所有「已結束 (PAST_CONCERT)」舊場次強制沉底；同狀態下按開騷日期由近至遠排列。
+ * 2. 修復跨年新巡演撞名吞通知 Bug (findExistingEvent)：
+ *    當新舊場次具明確不同年份（例：2026 舊騷 vs 2027 新巡演），不再因標題前 8 字相同而誤判為同一場，
+ *    避免新一年巡演繼承舊場 notified_flags 而漏寄官宣通知。
+ * 3. 修復跨年演出日期誤判 Bug (enforceDateStatusGuard)：
+ *    如遇「2026年12月31日至2027年1月2日」等跨年場次且無 ISO 日期時，改取正確結束年份，避免誤標已結束。
+ * 4. 修復電郵空白字元防重寄與寄信容錯：
+ *    統一 trim 電郵避免首封與更新信雙重發送；更新通知改為確認發信成功後才鎖定 notified_flags；
+ *    首封確認報告逐筆 try/catch 保護，防止單一電郵失敗中斷其他新用戶的狀態標記；
+ *    連結提取補齊 \u003d 轉義解碼。
+ * 5. 完整繼承 v2.6.1 / v2.6 / v2.5 防線：Log 電郵自動遮罩、音樂節跟歌手演出日計結束、
+ *    已售罄不補發買飛通知、過期 14 日賣飛防呆、購票頁實測預讀、跨區與平台一致攔截、雙 Key 秒切。
  */
 
 const PRIMARY_KEY = (process.env.GEMINI_PRIMARY_KEY || '').trim();
@@ -309,7 +314,11 @@ function pickNewerDirectUrl(candidateUrl, existingUrl) {
 function extractOfficialUrlsFromHtml(html, baseUrl = '') {
   const found = new Set();
   const text = String(html || '');
-  const normalized = text.replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/&amp;/gi, '&');
+  const normalized = text
+    .replace(/\\\//g, '/')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\u003d/gi, '=')
+    .replace(/&amp;/gi, '&');
   const urlRegex = /https?:\/\/[^\s"'<>\\)]+/gi;
   let m;
   while ((m = urlRegex.exec(normalized)) !== null) {
@@ -507,25 +516,33 @@ function enforceDateStatusGuard(ev) {
   }
 
   if (isNaN(endMs) && ev.event_date_text) {
-    const yMatch = ev.event_date_text.match(/(202[5-9])\s*年/);
-    if (yMatch) {
-      const year = parseInt(yMatch[1], 10);
+    // v2.6.2：同時處理跨年場次（例：「2026年12月31日至2027年1月2日」），避免只拎首年份引致誤判已結束
+    const yMatches = [...ev.event_date_text.matchAll(/(202[5-9])\s*年/g)];
+    if (yMatches.length > 0) {
+      const startYear = parseInt(yMatches[0][1], 10);
+      let endYear = parseInt(yMatches[yMatches.length - 1][1], 10);
       const mdMatches = [...ev.event_date_text.matchAll(/(\d{1,2})\s*月\s*(\d{1,2})\s*日/g)];
       if (mdMatches.length > 0) {
+        const first = mdMatches[0];
         const last = mdMatches[mdMatches.length - 1];
+        const firstM = parseInt(first[1], 10);
+        const firstD = parseInt(first[2], 10);
         let endM = parseInt(last[1], 10);
         let endD = parseInt(last[2], 10);
+        // 若文字只寫了一個年份但月份倒轉（例：2026年12月31日至1月2日），自動進位跨年
+        if (yMatches.length === 1 && endM < firstM) {
+          endYear = startYear + 1;
+        }
         const tailDay = ev.event_date_text.match(/(?:至|-|~|及|、)\s*(\d{1,2})\s*日/);
         if (tailDay) {
           const td = parseInt(tailDay[1], 10);
           if (td >= endD && td <= 31) endD = td;
         }
         const pad = n => String(n).padStart(2, '0');
-        ev.event_end_iso = `${year}-${pad(endM)}-${pad(endD)}T23:59:59+08:00`;
+        ev.event_end_iso = `${endYear}-${pad(endM)}-${pad(endD)}T23:59:59+08:00`;
         endMs = Date.parse(ev.event_end_iso);
         if (isNaN(startMs)) {
-          const first = mdMatches[0];
-          ev.event_start_iso = `${year}-${pad(parseInt(first[1], 10))}-${pad(parseInt(first[2], 10))}T00:00:00+08:00`;
+          ev.event_start_iso = `${startYear}-${pad(firstM)}-${pad(firstD)}T00:00:00+08:00`;
           startMs = Date.parse(ev.event_start_iso);
         }
       }
@@ -1164,7 +1181,7 @@ ${uniqueNewsSummary.join('\n')}
   return validatedEvents;
 }
 
-// ==================== 9. 事件去重比對 ＋ 精準通知觸發 ====================
+// ==================== 9. 事件去重比對 ＋ 精準通知觸發 ＋ 情報卡排序 ====================
 function findExistingEvent(newEv, existingEvents) {
   const exact = existingEvents.find(e => String(e.event_id).toLowerCase() === newEv.event_id.toLowerCase());
   if (exact) return exact;
@@ -1175,6 +1192,8 @@ function findExistingEvent(newEv, existingEvents) {
     if (String(e.region) !== newEv.region) return false;
     if (String(e.event_type) !== newEv.event_type) return false;
     const oldYear = (String(e.event_start_iso || '') + String(e.event_date_text || '')).match(/202[5-9]/)?.[0] || '';
+    // v2.6.2 修復：新舊場次明確不同年份時（例：2026 舊騷 vs 2027 新騷），嚴禁因標題前綴相近而誤併
+    if (newYear && oldYear && newYear !== oldYear) return false;
     if (newEv.event_type === 'SOLO' && newYear && oldYear && newYear === oldYear) return true;
     const oldTitle = String(e.event_title || '').toLowerCase();
     const curTitle = newEv.event_title.toLowerCase();
@@ -1247,7 +1266,7 @@ function evaluateNotificationTriggers(newEv, oldEv) {
   const triggers = [];
 
   if (newEv.status === 'PAST_CONCERT') {
-    return { triggers, nextFlags: Array.from(prevFlags).join(',') };
+    return { triggers, prevFlagsStr: Array.from(prevFlags).join(','), nextFlags: Array.from(prevFlags).join(',') };
   }
 
   if (!prevFlags.has('ANNOUNCED')) {
@@ -1287,7 +1306,44 @@ function evaluateNotificationTriggers(newEv, oldEv) {
   if (!DRY_RUN) {
     triggers.forEach(t => nextFlagsSet.add(t.flag));
   }
-  return { triggers, nextFlags: Array.from(nextFlagsSet).join(',') };
+  return {
+    triggers,
+    prevFlagsStr: Array.from(prevFlags).join(','),
+    nextFlags: Array.from(nextFlagsSet).join(',')
+  };
+}
+
+// v2.6.2：Email 情報卡強制排序權重（「即將開賣／官宣中」置頂，「已結束」沉底）
+function getEmailCardSortRank(ev) {
+  if (!ev) return 5; // 暫未核實到新演出（監察中）
+  switch (ev.status) {
+    case 'ENCORE_ON_SALE': return 1; // 加場／加推開賣最優先
+    case 'ON_SALE': return 2;        // 發售中／即將開賣
+    case 'ANNOUNCED': return 3;      // 已官宣待售票
+    case 'SOLD_OUT': return 4;       // 未來場次但已售罄
+    case 'PAST_CONCERT': return 6;   // 已結束舊場次一律沉底
+    default: return 3;
+  }
+}
+
+function sortEmailCardEntries(entries) {
+  return entries
+    .slice()
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      // 未來場次：開騷日期愈近愈靠頂；已結束場次：愈近結束愈靠前
+      if (a.rank <= 4) {
+        const ta = isNaN(a.startMs) ? Number.POSITIVE_INFINITY : a.startMs;
+        const tb = isNaN(b.startMs) ? Number.POSITIVE_INFINITY : b.startMs;
+        if (ta !== tb) return ta - tb;
+      } else if (a.rank === 6) {
+        const ta = isNaN(a.startMs) ? 0 : a.startMs;
+        const tb = isNaN(b.startMs) ? 0 : b.startMs;
+        if (ta !== tb) return tb - ta;
+      }
+      return a.origIdx - b.origIdx;
+    })
+    .map(item => item.card);
 }
 
 function toEmailCard(ev, region, trigger) {
@@ -1304,7 +1360,11 @@ function toEmailCard(ev, region, trigger) {
     bannerColor: trigger?.color || (isPast ? '#a855f7' : (isSoldOut ? '#f59e0b' : '#10b981')),
     bannerTitle: trigger
       ? `${trigger.badge}（${region}站）`
-      : (isPast ? `🏁 【${region}站】近期演出已圓滿結束（正監察未來新一輪）` : `🟢 【${region}站】已核實最新演出情報`),
+      : (isPast
+          ? `🏁 【${region}站】近期演出已圓滿結束（正監察未來新一輪）`
+          : (isSoldOut
+              ? `🟠 【${region}站】演出門票已售罄（正監察加場／加推）`
+              : `🟢 【${region}站】已核實最新演出情報`)),
     bannerSub: ev.event_title,
     title: ev.event_title,
     venue: ev.venue,
@@ -1323,7 +1383,7 @@ function toEmailCard(ev, region, trigger) {
 async function main() {
   const todayInfo = getTodayHKInfo();
   console.log('==============================================================');
-  console.log(`🚀 R!Concert V2 核對引擎 v2.6.1｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
+  console.log(`🚀 R!Concert V2 核對引擎 v2.6.2｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
   console.log(`🌏 本次涵蓋地區：${ALLOWED_REGIONS.join('、')}｜香港時間：${todayInfo.display}`);
   console.log('==============================================================\n');
 
@@ -1349,7 +1409,7 @@ async function main() {
         updated_count: 0,
         emails_sent: 0,
         ai_engine_msg: '待命中（目前無生效訂閱）',
-        notes: 'v2.6.1 巡邏正常完成'
+        notes: 'v2.6.2 巡邏正常完成'
       }
     });
     return;
@@ -1363,10 +1423,12 @@ async function main() {
     if (!rawArtist) continue;
     const profile = await ensureArtistProfile(rawArtist, sub.canonical_artist, profiles);
 
-    const regions = String(sub.regions || '香港')
+    const parsedRegions = String(sub.regions || '香港')
+      .replace(/臺灣/g, '台灣')
       .split(/[,，、\/]/)
       .map(r => r.trim())
       .filter(r => ALLOWED_REGIONS.includes(r));
+    const regions = parsedRegions.length > 0 ? parsedRegions : [ALLOWED_REGIONS[0] || '香港'];
 
     const isInitialPending = String(sub.initial_scan_done).toUpperCase() !== 'TRUE';
     if (isInitialPending) pendingInitialSubs.push({ sub, profile, regions });
@@ -1376,7 +1438,8 @@ async function main() {
       if (!watchGroups.has(groupKey)) {
         watchGroups.set(groupKey, { profile, region, emails: new Set() });
       }
-      if (sub.email) watchGroups.get(groupKey).emails.add(String(sub.email).trim().toLowerCase());
+      const cleanEmail = String(sub.email || '').trim().toLowerCase();
+      if (cleanEmail) watchGroups.get(groupKey).emails.add(cleanEmail);
     }
   }
 
@@ -1410,8 +1473,48 @@ async function main() {
           ev.verified_direct_url = pickNewerDirectUrl(ev.verified_direct_url, oldValidUrl);
         }
 
-        const { triggers, nextFlags } = evaluateNotificationTriggers(ev, oldEv);
-        ev.notified_flags = nextFlags;
+        const { triggers, prevFlagsStr, nextFlags } = evaluateNotificationTriggers(ev, oldEv);
+
+        const nonInitialEmails = Array.from(emails).filter(em =>
+          !pendingInitialSubs.some(p =>
+            String(p.sub.email || '').trim().toLowerCase() === em &&
+            p.profile.canonical_artist === profile.canonical_artist
+          )
+        );
+
+        let emailSucceeded = true;
+        if (triggers.length > 0 && nonInitialEmails.length > 0) {
+          const topTrigger = triggers[triggers.length - 1];
+          const emailPayload = {
+            bcc: nonInitialEmails,
+            subject: `R!Concert 【${topTrigger.badge}】${profile.canonical_artist} (${region}站)`,
+            badgeText: `【${topTrigger.badge}】`,
+            artistName: profile.canonical_artist,
+            identityNote: profile.identity_note,
+            regionSummaryText: region,
+            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.2 實測核對＋防誤報守衛）`,
+            cards: [toEmailCard(ev, region, topTrigger)]
+          };
+
+          if (DRY_RUN) {
+            console.log(`      🧪 [DRY_RUN 模擬發信] 主旨：${emailPayload.subject} -> 收件人 ${nonInitialEmails.length} 位`);
+          } else {
+            try {
+              const sendRes = await callGas({ action: 'engine_send_email', emailPayload });
+              if (sendRes && sendRes.success === false) {
+                throw new Error(sendRes.message || 'GAS 回傳發信失敗');
+              }
+              emailsSentCount += nonInitialEmails.length;
+              console.log(`      📩 已發送更新通知信至 ${nonInitialEmails.length} 位訂閱者`);
+            } catch (sendErr) {
+              emailSucceeded = false;
+              console.log(`      ⚠️ 更新通知信發送失敗（保留舊旗標待下輪重試）：${sendErr.message}`);
+            }
+          }
+        }
+
+        // 確認通知發送無誤後才寫入新旗標，避免發信失敗卻永久鎖死旗標導致漏通知
+        ev.notified_flags = emailSucceeded ? nextFlags : prevFlagsStr;
 
         await callGas({ action: 'engine_upsert_event', event: ev });
         updatedEventsCount++;
@@ -1427,32 +1530,6 @@ async function main() {
         console.log(`      🎫 公售：${ev.public_sale_text} ${ev.public_sale_start_iso ? '(' + ev.public_sale_start_iso + ')' : ''}`);
         console.log(`      🔗 已驗證直達Link：${ev.verified_direct_url || '（尚未上架/未抓到）'}`);
         console.log(`      🏷️ 狀態：${ev.status} ｜ 觸發通知項：${triggers.map(t => t.flag).join(', ') || '無新觸發'}`);
-
-        const nonInitialEmails = Array.from(emails).filter(em =>
-          !pendingInitialSubs.some(p => p.sub.email.toLowerCase() === em && p.profile.canonical_artist === profile.canonical_artist)
-        );
-
-        if (triggers.length > 0 && nonInitialEmails.length > 0) {
-          const topTrigger = triggers[triggers.length - 1];
-          const emailPayload = {
-            bcc: nonInitialEmails,
-            subject: `R!Concert 【${topTrigger.badge}】${profile.canonical_artist} (${region}站)`,
-            badgeText: `【${topTrigger.badge}】`,
-            artistName: profile.canonical_artist,
-            identityNote: profile.identity_note,
-            regionSummaryText: region,
-            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.1 實測核對＋防誤報守衛）`,
-            cards: [toEmailCard(ev, region, topTrigger)]
-          };
-
-          if (DRY_RUN) {
-            console.log(`      🧪 [DRY_RUN 模擬發信] 主旨：${emailPayload.subject} -> 收件人 ${nonInitialEmails.length} 位`);
-          } else {
-            await callGas({ action: 'engine_send_email', emailPayload });
-            emailsSentCount += nonInitialEmails.length;
-            console.log(`      📩 已發送更新通知信至 ${nonInitialEmails.length} 位訂閱者`);
-          }
-        }
       }
     } catch (err) {
       console.log(`   ❌ 核對失敗：${err.message}`);
@@ -1469,12 +1546,33 @@ async function main() {
 
     for (const item of pendingInitialSubs) {
       const { sub, profile, regions } = item;
-      const cards = [];
+      const cardEntries = [];
+      let idxCounter = 0;
+
       for (const reg of regions) {
         const evs = resultsByArtistRegion.get(`${profile.canonical_artist}__${reg}`) || [];
-        if (evs.length === 0) cards.push(toEmailCard(null, reg, null));
-        else evs.forEach(ev => cards.push(toEmailCard(ev, reg, null)));
+        if (evs.length === 0) {
+          cardEntries.push({
+            card: toEmailCard(null, reg, null),
+            rank: getEmailCardSortRank(null),
+            startMs: NaN,
+            origIdx: idxCounter++
+          });
+        } else {
+          evs.forEach(ev => {
+            const startMs = ev.event_start_iso ? Date.parse(ev.event_start_iso) : (ev.event_end_iso ? Date.parse(ev.event_end_iso) : NaN);
+            cardEntries.push({
+              card: toEmailCard(ev, reg, null),
+              rank: getEmailCardSortRank(ev),
+              startMs,
+              origIdx: idxCounter++
+            });
+          });
+        }
       }
+
+      // v2.6.2：強制排序（即將開賣／官宣中置頂，已結束場次一律沉底）
+      const cards = sortEmailCardEntries(cardEntries);
 
       const upcomingCount = cards.filter(c => c.found && !c.isPast).length;
       const pastCount = cards.filter(c => c.found && c.isPast).length;
@@ -1482,25 +1580,35 @@ async function main() {
       if (upcomingCount > 0) statusTag = `已核實 ${upcomingCount} 項即將演出情報`;
       else if (pastCount > 0) statusTag = '近期場次已結束・正監察新一輪';
 
+      const cleanTo = String(sub.email || '').trim().toLowerCase();
+      if (!cleanTo) continue;
+
       const emailPayload = {
-        to: String(sub.email).trim().toLowerCase(),
+        to: cleanTo,
         subject: `R!Concert V2 【${statusTag}】${profile.canonical_artist} (${regions.join(' / ')})`,
         badgeText: `【✅ 登記成功 ＆ 分區核對報告（${statusTag}）】`,
         artistName: profile.canonical_artist,
         identityNote: profile.identity_note,
         regionSummaryText: regions.join('、'),
-        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.1 全文交叉核對）`,
+        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.2 全文交叉核對）`,
         cards
       };
 
       if (DRY_RUN) {
         console.log(`   🧪 [DRY_RUN 首封確認信預覽] 給 ${maskEmail(emailPayload.to)}｜主旨：${emailPayload.subject}（含 ${cards.length} 張情報卡）`);
       } else {
-        await callGas({ action: 'engine_send_email', emailPayload });
-        emailsSentCount++;
-        scannedIds.push(sub.sub_id);
-        canonMap[sub.sub_id] = profile.canonical_artist;
-        console.log(`   📩 已寄出首封報告至 ${maskEmail(emailPayload.to)}（${profile.canonical_artist}）`);
+        try {
+          const sendRes = await callGas({ action: 'engine_send_email', emailPayload });
+          if (sendRes && sendRes.success === false) {
+            throw new Error(sendRes.message || 'GAS 回傳發信失敗');
+          }
+          emailsSentCount++;
+          scannedIds.push(sub.sub_id);
+          canonMap[sub.sub_id] = profile.canonical_artist;
+          console.log(`   📩 已寄出首封報告至 ${maskEmail(emailPayload.to)}（${profile.canonical_artist}）`);
+        } catch (sendErr) {
+          console.log(`   ⚠️ 首封報告寄送失敗 (${maskEmail(emailPayload.to)} / ${profile.canonical_artist})：${sendErr.message}`);
+        }
       }
     }
 
@@ -1519,7 +1627,7 @@ async function main() {
       updated_count: updatedEventsCount,
       emails_sent: emailsSentCount,
       ai_engine_msg: aiSummary,
-      notes: DRY_RUN ? 'v2.6.1 手動測試模式（未發信）' : `v2.6.1 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
+      notes: DRY_RUN ? 'v2.6.2 手動測試模式（未發信）' : `v2.6.2 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
     }
   });
 
