@@ -1,18 +1,15 @@
 /**
- * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6 精準防誤報強化版)
+ * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.1 公開倉庫私隱強化版)
  * --------------------------------------------------------------------
- * v2.6 核心升級（針對實測觀察的 3 項邊界狀況全數根治）：
- * 1. 音樂節結束日鎖定「目標歌手實際演出日」：
- *    要求 AI 填寫音樂節的 event_start_iso / event_end_iso 時，優先以該歌手實際登場日期為準
- *    （例：Clockenflap 為 12/4–6，Pami 於 12/5 演出，則結束日鎖定 12/5），
- *    避免歌手唱完翌日才因音樂節未完而補發「出場時段已公布」通知。
- * 2. 已售罄場次 (SOLD_OUT) 禁止補發直達購票頁通知：
- *    一早賣晒飛的場次不再觸發 DIRECT_LINK / PRESALE / 24H 倒數提醒。
- * 3. 過期賣飛防呆守衛（專治快達票等動態網頁下架死 Link）：
- *    針對 SPA 動態購票頁（伺服器永遠回傳 200 OK 但畫面顯示「沒有找到相關內容」），
- *    若該場次公售或優先開賣／結束日期已過去超過 14 日（非最新加場 ENCORE_ON_SALE），
- *    就算事後才撈到舊連結亦不再補發 DIRECT_LINK 通知。
- * 4. 完整繼承 v2.5 防線：購票頁實測預讀、跨區與售票平台一致攔截、三層封殺展覽／電影／商場舖位、
+ * v2.6.1 私隱升級（專為 Public 倉庫享無限 Actions 分鐘同時保護電郵私隱）：
+ * - 新增 maskEmail() 電郵遮罩函式：凡於 GitHub Actions Log 印出首次訂閱報告收件人時，
+ *   一律自動遮蔽為「首字***@網域」（例：r***@gmail.com），不影響寄信給真實電郵。
+ *
+ * 完整繼承 v2.6 / v2.5 防線：
+ * 1. 音樂節結束日鎖定「目標歌手實際演出日」，避免歌手唱完翌日才補發出場時段通知。
+ * 2. 已售罄場次 (SOLD_OUT) 禁止補發直達購票頁／優先／24H 倒數提醒。
+ * 3. 過期賣飛防呆守衛：公售或優先日期已過去超過 14 日（非加場）不再補發 DIRECT_LINK。
+ * 4. 購票頁內容實測預讀、跨區與售票平台一致攔截、三層封殺展覽／電影／商場舖位、
  *    團體與個人嚴格分家、has_active_presale 布林值守衛、快達票新舊 projectId 取新、雙 Key 秒切。
  */
 
@@ -183,6 +180,14 @@ const BROWSER_HEADERS = {
 // ==================== 2. 基礎工具與守衛 ====================
 function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
+}
+
+// v2.6.1：Log 電郵私隱遮罩（royleung313@gmail.com -> r***@gmail.com）
+function maskEmail(email) {
+  const s = String(email || '').trim();
+  const atIdx = s.indexOf('@');
+  if (atIdx <= 0) return '***';
+  return `${s[0]}***${s.slice(atIdx)}`;
 }
 
 function getTodayHKInfo() {
@@ -1318,7 +1323,7 @@ function toEmailCard(ev, region, trigger) {
 async function main() {
   const todayInfo = getTodayHKInfo();
   console.log('==============================================================');
-  console.log(`🚀 R!Concert V2 核對引擎 v2.6｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
+  console.log(`🚀 R!Concert V2 核對引擎 v2.6.1｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
   console.log(`🌏 本次涵蓋地區：${ALLOWED_REGIONS.join('、')}｜香港時間：${todayInfo.display}`);
   console.log('==============================================================\n');
 
@@ -1344,7 +1349,7 @@ async function main() {
         updated_count: 0,
         emails_sent: 0,
         ai_engine_msg: '待命中（目前無生效訂閱）',
-        notes: 'v2.6 巡邏正常完成'
+        notes: 'v2.6.1 巡邏正常完成'
       }
     });
     return;
@@ -1436,7 +1441,7 @@ async function main() {
             artistName: profile.canonical_artist,
             identityNote: profile.identity_note,
             regionSummaryText: region,
-            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6 實測核對＋防誤報守衛）`,
+            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.1 實測核對＋防誤報守衛）`,
             cards: [toEmailCard(ev, region, topTrigger)]
           };
 
@@ -1484,18 +1489,18 @@ async function main() {
         artistName: profile.canonical_artist,
         identityNote: profile.identity_note,
         regionSummaryText: regions.join('、'),
-        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6 全文交叉核對）`,
+        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.1 全文交叉核對）`,
         cards
       };
 
       if (DRY_RUN) {
-        console.log(`   🧪 [DRY_RUN 首封確認信預覽] 給 ${emailPayload.to}｜主旨：${emailPayload.subject}（含 ${cards.length} 張情報卡）`);
+        console.log(`   🧪 [DRY_RUN 首封確認信預覽] 給 ${maskEmail(emailPayload.to)}｜主旨：${emailPayload.subject}（含 ${cards.length} 張情報卡）`);
       } else {
         await callGas({ action: 'engine_send_email', emailPayload });
         emailsSentCount++;
         scannedIds.push(sub.sub_id);
         canonMap[sub.sub_id] = profile.canonical_artist;
-        console.log(`   📩 已寄出首封報告至 ${emailPayload.to}（${profile.canonical_artist}）`);
+        console.log(`   📩 已寄出首封報告至 ${maskEmail(emailPayload.to)}（${profile.canonical_artist}）`);
       }
     }
 
@@ -1514,7 +1519,7 @@ async function main() {
       updated_count: updatedEventsCount,
       emails_sent: emailsSentCount,
       ai_engine_msg: aiSummary,
-      notes: DRY_RUN ? 'v2.6 手動測試模式（未發信）' : `v2.6 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
+      notes: DRY_RUN ? 'v2.6.1 手動測試模式（未發信）' : `v2.6.1 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
     }
   });
 
