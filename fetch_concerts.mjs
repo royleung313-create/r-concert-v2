@@ -1,10 +1,12 @@
 /**
- * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.3 近30日突發通道＋防舊聞淹沒版)
+ * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.4 近30日按時間倒序修正版)
  * --------------------------------------------------------------------
- * v2.6.3 更新重點（保留原有 3 路搜證與全部防線，僅極簡補上 1 條近 30 日通道）：
- * - 新增第 4 路「近 30 日突發官宣通道」(when:30d)：專防剛官宣之新一輪／同名巡演（如 2027 新騷）
- *   被半年前高權重舊場次報導擠出 Google News RSS 前排；該通道抓得之新文置於清單最前並享深抓優先權。
- * - Log 搜證摘要同步顯示「近30日:X」篇數，方便於 Actions Log 一眼核對最新官宣是否入網。
+ * v2.6.4 關鍵除錯（僅微調近 30 日通道排序，完全不動核心核對與原有 3 路）：
+ * - 修復 Google News RSS 預設按「權重」而非「最新時間」排序導致新官宣被截斷的 Bug：
+ *   近 30 日通道改為讀取最多 40 筆結果後，強制按發布時間 (pubMs) 由新到舊排序再取頭 8 篇，
+ *   確保剛發布幾小時的新官宣（如 2027 紅館新騷）穩居第 1 位，不再被近兩週舊文擠走。
+ * - 簡化近 30 日搜尋語法（移除查詢內的負向詞，交由程式層 JUNK_TITLE_REGEX 過濾）避免干擾索引。
+ * - Actions Log 加印近 30 日最新命中的前 2 篇標題與日期，方便一眼驗收。
  *
  * 完整繼承 v2.6.2 / v2.6.1 / v2.6 / v2.5 全部功能：
  * 1. Email 情報卡強制排序（解決舊場次佔據開信頂部問題）：
@@ -729,16 +731,17 @@ async function callGeminiJson(promptText, taskLabel = 'AI核對') {
 }
 
 // ==================== 6. Google News RSS (港澳/台灣分區) ＋ 解碼深抓全文 ====================
-async function fetchGoogleNewsRss(query, locale = { hl: 'zh-HK', gl: 'HK', ceid: 'HK:zh-Hant' }, limit = 10) {
+async function fetchGoogleNewsRss(query, locale = { hl: 'zh-HK', gl: 'HK', ceid: 'HK:zh-Hant' }, limit = 10, sortByNewest = false) {
   const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${locale.hl}&gl=${locale.gl}&ceid=${locale.ceid}`;
   const items = [];
+  const parseCap = sortByNewest ? 40 : limit;
   try {
     const res = await fetchWithTimeout(url, {}, 10000);
     if (!res.ok) return items;
     const xml = await res.text();
     const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
     let m;
-    while ((m = itemRegex.exec(xml)) !== null && items.length < limit) {
+    while ((m = itemRegex.exec(xml)) !== null && items.length < parseCap) {
       const block = m[1];
       const title = decodeXmlEntities((block.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '');
       const link = decodeXmlEntities((block.match(/<link>([\s\S]*?)<\/link>/i) || [])[1] || '');
@@ -751,6 +754,10 @@ async function fetchGoogleNewsRss(query, locale = { hl: 'zh-HK', gl: 'HK', ceid:
       }
     }
   } catch {}
+  if (sortByNewest) {
+    items.sort((a, b) => b.pubMs - a.pubMs);
+    return items.slice(0, limit);
+  }
   return items;
 }
 
@@ -951,11 +958,11 @@ async function investigateArtistInRegion(profile, region) {
   const gQueryMain = `(${kwOr}) ${regMeta.queryTerms} (演唱會 OR 開騷 OR 開唱 OR 門票 OR 公售 OR 搶票 OR 優先 OR 抽籤 OR Concert) -展覽 -特展 -媒體展 -電影 -快閃店`;
   const gQueryTicket = `(${kwOr}) "${region}" (${regMeta.ticketKeywords}) -展覽 -特展 -快閃店`;
   const gQueryFestival = `(${kwOr}) "${region}" (${regMeta.festivalKeywords})`;
-  // v2.6.3：第 4 路「近 30 日突發通道」，專防剛官宣新騷被舊場次高權重報導淹沒
-  const gQueryRecent = `(${kwOr}) ${regMeta.recentRegionTerms || `"${region}"`} (演唱會 OR 門票 OR 音樂節 OR Concert) when:30d -展覽 -快閃店`;
+  // v2.6.4：第 4 路「近 30 日突發通道」改按發布時間由新到舊強制排序，確保剛出爐官宣穩居第 1 位
+  const gQueryRecent = `(${kwOr}) ${regMeta.recentRegionTerms || `"${region}"`} (演唱會 OR 門票 OR 音樂節 OR Concert) when:30d`;
 
   const [gRecent, gMain, gTicket, gFest] = await Promise.all([
-    fetchGoogleNewsRss(gQueryRecent, regMeta.newsLocale, 6),
+    fetchGoogleNewsRss(gQueryRecent, regMeta.newsLocale, 8, true),
     fetchGoogleNewsRss(gQueryMain, regMeta.newsLocale, 8),
     fetchGoogleNewsRss(gQueryTicket, regMeta.newsLocale, 8),
     fetchGoogleNewsRss(gQueryFestival, regMeta.newsLocale, 6)
@@ -988,6 +995,13 @@ async function investigateArtistInRegion(profile, region) {
   const verifiedTicketUrls = verifiedTicketEntries.map(x => x.url);
 
   console.log(`   🔎 [${profile.canonical_artist} - ${region}] 搜證完成：新聞(${allNews.length}｜近30日:${gRecent.length})｜解碼(${deep.decodedCount})｜深抓全文(${deep.fetchedPages.length})｜實測通過真Link(${verifiedTicketEntries.length})`);
+  if (gRecent.length > 0) {
+    const previewRecent = gRecent.slice(0, 2).map(x => {
+      const dt = x.pubMs ? new Date(x.pubMs + 8 * 3600 * 1000).toISOString().slice(5, 10) : '??';
+      return `[${dt}] ${x.title.slice(0, 34)}`;
+    }).join(' ｜ ');
+    console.log(`      📰 近30日最新：${previewRecent}`);
+  }
   if (verifiedTicketEntries.length > 0) {
     console.log(`      🔗 通過實測真 Link：${verifiedTicketEntries.slice(0, 3).map(x => `${x.url} [${x.pageTitle.slice(0, 28)}]`).join(' , ')}`);
   }
@@ -1395,7 +1409,7 @@ function toEmailCard(ev, region, trigger) {
 async function main() {
   const todayInfo = getTodayHKInfo();
   console.log('==============================================================');
-  console.log(`🚀 R!Concert V2 核對引擎 v2.6.3｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
+  console.log(`🚀 R!Concert V2 核對引擎 v2.6.4｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
   console.log(`🌏 本次涵蓋地區：${ALLOWED_REGIONS.join('、')}｜香港時間：${todayInfo.display}`);
   console.log('==============================================================\n');
 
@@ -1421,7 +1435,7 @@ async function main() {
         updated_count: 0,
         emails_sent: 0,
         ai_engine_msg: '待命中（目前無生效訂閱）',
-        notes: 'v2.6.3 巡邏正常完成'
+        notes: 'v2.6.4 巡邏正常完成'
       }
     });
     return;
@@ -1504,7 +1518,7 @@ async function main() {
             artistName: profile.canonical_artist,
             identityNote: profile.identity_note,
             regionSummaryText: region,
-            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.3 實測核對＋防誤報守衛）`,
+            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.4 實測核對＋防誤報守衛）`,
             cards: [toEmailCard(ev, region, topTrigger)]
           };
 
@@ -1602,7 +1616,7 @@ async function main() {
         artistName: profile.canonical_artist,
         identityNote: profile.identity_note,
         regionSummaryText: regions.join('、'),
-        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.3 全文交叉核對）`,
+        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.4 全文交叉核對）`,
         cards
       };
 
@@ -1639,7 +1653,7 @@ async function main() {
       updated_count: updatedEventsCount,
       emails_sent: emailsSentCount,
       ai_engine_msg: aiSummary,
-      notes: DRY_RUN ? 'v2.6.3 手動測試模式（未發信）' : `v2.6.3 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
+      notes: DRY_RUN ? 'v2.6.4 手動測試模式（未發信）' : `v2.6.4 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
     }
   });
 
