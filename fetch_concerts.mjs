@@ -1,14 +1,15 @@
 /**
- * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.4 近30日按時間倒序修正版)
+ * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.5 地區防搶位＋長網頁完整讀取版)
  * --------------------------------------------------------------------
- * v2.6.4 關鍵除錯（僅微調近 30 日通道排序，完全不動核心核對與原有 3 路）：
- * - 修復 Google News RSS 預設按「權重」而非「最新時間」排序導致新官宣被截斷的 Bug：
- *   近 30 日通道改為讀取最多 40 筆結果後，強制按發布時間 (pubMs) 由新到舊排序再取頭 8 篇，
- *   確保剛發布幾小時的新官宣（如 2027 紅館新騷）穩居第 1 位，不再被近兩週舊文擠走。
- * - 簡化近 30 日搜尋語法（移除查詢內的負向詞，交由程式層 JUNK_TITLE_REGEX 過濾）避免干擾索引。
- * - Actions Log 加印近 30 日最新命中的前 2 篇標題與日期，方便一眼驗收。
+ * v2.6.5 精準除錯（不動 AI 核對鐵律與原有 3 路搜證，專治跨區搶位與長網頁截斷）：
+ * 1. 地區標題加／扣分＋深抓名額平衡：查香港站時標題含香港／紅館／啟德等加分，明顯屬外地（如耶誕城／台北／澳門）
+ *    自動扣分；近 30 日通道最多佔 4 個解碼名額，確保原本 3 路穩陣通道永不被擠走。
+ * 2. 長網頁防攔腰截斷：將原始 HTML 上限由 420KB 放寬至 1.5MB，先完整剝除 <head>/<script>/<style>
+ *    再擷取正文，避免大型媒體頁（如香港01）未讀到內文即被斬斷。
+ * 3. Log 加印「深抓明細」：清楚列出前幾篇解碼頁的抓取狀態（成功字數／HTTP狀態碼／逾時）與網域，
+ *    一眼分辨是否遇上媒體反爬蟲擋 IP。
  *
- * 完整繼承 v2.6.2 / v2.6.1 / v2.6 / v2.5 全部功能：
+ * 完整繼承 v2.6.4 / v2.6.2 / v2.6.1 / v2.6 / v2.5 全部功能：
  * 1. Email 情報卡強制排序（解決舊場次佔據開信頂部問題）：
  *    首封確認報告依序置頂「加場發售 → 發售中 → 已官宣 → 已售罄 → 監察中」，
  *    所有「已結束 (PAST_CONCERT)」舊場次強制沉底；同狀態下按開騷日期由近至遠排列。
@@ -92,6 +93,13 @@ const REGION_PAGE_MARKERS = {
     strong: /台灣站|臺灣站|台北站|臺北站|高雄站|台北小巨蛋|臺北小巨蛋|台北大巨蛋|臺北大巨蛋|高雄巨蛋|高雄國家體育場|世運主場館|台北流行音樂中心|高雄流行音樂中心|林口體育館|Taipei\s*Arena|Kaohsiung/i,
     any: /台灣|臺灣|台北|臺北|高雄|NT\$|TWD|新台幣/i
   }
+};
+
+// v2.6.5：新聞標題地區判別特徵（防外地新聞霸佔深抓名額）
+const REGION_TITLE_HINTS = {
+  '香港': /香港|紅館|紅磡|啟德|亞博|西九|麥花臣|竹翠公園|中環海濱|Clockenflap|Hong\s*Kong|HK/i,
+  '澳門': /澳門|威尼斯人|銀河綜藝館|銀河|倫敦人|新濠影滙|百老匯|Macau|Macao/i,
+  '台灣': /台灣|臺灣|台北|臺北|新北|耶誕城|高雄|台中|臺中|台南|臺南|桃園|小巨蛋|大巨蛋|北流|高流|林口|世運|大港開唱|Taipei|Kaohsiung/i
 };
 
 const PLATFORM_CATALOG = {
@@ -761,7 +769,7 @@ async function fetchGoogleNewsRss(query, locale = { hl: 'zh-HK', gl: 'HK', ceid:
   return items;
 }
 
-function scoreNewsForDeepFetch(item) {
+function scoreNewsForDeepFetch(item, region = '') {
   let score = item._fromRecent ? 40 : 0;
   const title = item.title || '';
   const src = item.source || '';
@@ -777,6 +785,19 @@ function scoreNewsForDeepFetch(item) {
   if (/香港01|HK01|港生活|UHK|U Lifestyle|點新聞|星島|新假期|HolidaySmart|Time Out|am730|TOPick|經濟日報|明報|Vogue|ELLE|Marie Claire|GQ|KKBOX|Timable|吹音樂|LINE TODAY|ETtoday|聯合新聞網|UDN|中時|自由時報|鏡週刊|Yahoo奇摩/i.test(src + title)) {
     score += 35;
   }
+
+  // v2.6.5：地區標題加／扣分，防止外地新聞（例：新北耶誕城）搶走香港站深抓名額
+  if (region && REGION_TITLE_HINTS[region]) {
+    const matchesTarget = REGION_TITLE_HINTS[region].test(title);
+    if (matchesTarget) {
+      score += 50;
+    } else {
+      const matchesOther = Object.entries(REGION_TITLE_HINTS).some(
+        ([otherReg, re]) => otherReg !== region && re.test(title)
+      );
+      if (matchesOther) score -= 120;
+    }
+  }
   return score;
 }
 
@@ -785,7 +806,7 @@ function extractFocusedExcerpt(fullText, aliases, maxLen = 2800) {
   const low = fullText.toLowerCase();
   const focusKeywords = [
     ...aliases.map(a => a.toLowerCase()),
-    '票價', 'hk$', 'hkd', 'nt$', 'ntd', '台幣', '公開發售', '公售', '優先訂票', '優先購', '預購', '開賣', '搶票', '抽籤',
+    '2027', '紅館', '啟德', '票價', 'hk$', 'hkd', 'nt$', 'ntd', '台幣', '公開發售', '公售', '優先訂票', '優先購', '預購', '開賣', '搶票', '抽籤',
     '快達票', 'hkticketing', 'cityline', 'urbtix', 'ticketflap', 'livenation', '拓元', 'tixcraft', 'kktix', '寬宏', 'ibon', '遠大', '年代',
     '時間表', 'timetable', '演出時間', '出場時間', '舞台', '陣容', '名單', 'lineup', 'clockenflap', '大港開唱'
   ];
@@ -810,17 +831,33 @@ function extractFocusedExcerpt(fullText, aliases, maxLen = 2800) {
   return out.slice(0, maxLen);
 }
 
-async function decodeAndDeepFetchArticles(newsItems, aliases, maxPages = 6) {
+async function decodeAndDeepFetchArticles(newsItems, aliases, maxPages = 6, region = '') {
   const seenTitles = new Set();
   const rankedNews = [];
   for (const n of newsItems) {
     const key = n.title.slice(0, 18);
     if (seenTitles.has(key)) continue;
     seenTitles.add(key);
-    rankedNews.push({ ...n, _score: scoreNewsForDeepFetch(n) });
+    rankedNews.push({ ...n, _score: scoreNewsForDeepFetch(n, region) });
   }
   rankedNews.sort((a, b) => b._score - a._score);
-  const topNewsToDecode = rankedNews.slice(0, 8);
+
+  // v2.6.5：平衡解碼名額——近 30 日通道最多佔 4 席（且排除負分跨區文），至少保留 4 席給原有 3 路穩陣通道
+  const recentCandidates = rankedNews.filter(x => x._fromRecent && x._score > 0).slice(0, 4);
+  const pickedSet = new Set(recentCandidates);
+  const classicCandidates = rankedNews.filter(x => !x._fromRecent && !pickedSet.has(x)).slice(0, Math.max(4, 8 - recentCandidates.length));
+  classicCandidates.forEach(x => pickedSet.add(x));
+  const topNewsToDecode = [...recentCandidates, ...classicCandidates];
+  if (topNewsToDecode.length < 8) {
+    for (const x of rankedNews) {
+      if (topNewsToDecode.length >= 8) break;
+      if (!pickedSet.has(x)) {
+        topNewsToDecode.push(x);
+        pickedSet.add(x);
+      }
+    }
+  }
+  topNewsToDecode.sort((a, b) => b._score - a._score);
 
   const decodedUrls = await Promise.all(
     topNewsToDecode.map(async n => {
@@ -832,6 +869,11 @@ async function decodeAndDeepFetchArticles(newsItems, aliases, maxPages = 6) {
   const validDecoded = decodedUrls.filter(Boolean).filter(x => !isScalperUrl(x.url));
   const fetchedPages = [];
   const harvestedOfficialUrls = new Set();
+  const fetchLogs = [];
+
+  const getHost = u => {
+    try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return 'unknown'; }
+  };
 
   const seenFetchUrls = new Set();
   for (const target of validDecoded) {
@@ -839,33 +881,48 @@ async function decodeAndDeepFetchArticles(newsItems, aliases, maxPages = 6) {
     if (!target.url || seenFetchUrls.has(target.url)) continue;
     seenFetchUrls.add(target.url);
 
+    const host = getHost(target.url);
     if (isOfficialDeepTicketUrl(target.url)) harvestedOfficialUrls.add(target.url);
 
     try {
       const res = await fetchWithTimeout(target.url, { redirect: 'follow' }, 9000);
-      if (!res.ok) continue;
+      if (!res.ok) {
+        fetchLogs.push(`HTTP${res.status}[${host}]`);
+        continue;
+      }
       const ct = res.headers.get('content-type') || '';
-      if (!ct.includes('text/html') && !ct.includes('application/xhtml')) continue;
+      if (!ct.includes('text/html') && !ct.includes('application/xhtml')) {
+        fetchLogs.push(`非HTML[${host}]`);
+        continue;
+      }
 
-      const html = (await res.text()).slice(0, 420000);
-      const linksInside = extractOfficialUrlsFromHtml(html, res.url || target.url);
+      // v2.6.5：放寬至 1.5MB 並先完整剝除 <head>/<script>/<style>，防止長網頁正文被攔腰斬斷
+      const rawHtml = (await res.text()).slice(0, 1500000);
+      const linksInside = extractOfficialUrlsFromHtml(rawHtml, res.url || target.url);
       linksInside.forEach(l => harvestedOfficialUrls.add(l));
 
-      const cleanText = stripHtml(html);
+      const cleanText = stripHtml(rawHtml);
       if (cleanText.length >= 180) {
         fetchedPages.push({
           url: res.url || target.url,
           title: target.title,
           excerpt: extractFocusedExcerpt(cleanText, aliases, 2800)
         });
+        fetchLogs.push(`OK:${cleanText.length}字[${host}]`);
+      } else {
+        fetchLogs.push(`過短:${cleanText.length}字[${host}]`);
       }
-    } catch {}
+    } catch (err) {
+      fetchLogs.push(`${err.name === 'AbortError' ? '超時' : '錯誤'}[${host}]`);
+    }
   }
 
   return {
     decodedCount: validDecoded.length,
     fetchedPages,
-    harvestedOfficialUrls: Array.from(harvestedOfficialUrls)
+    harvestedOfficialUrls: Array.from(harvestedOfficialUrls),
+    fetchLogs,
+    rankedNews
   };
 }
 
@@ -970,7 +1027,7 @@ async function investigateArtistInRegion(profile, region) {
 
   gRecent.forEach(item => { item._fromRecent = true; });
   const allNews = [...gRecent, ...gTicket, ...gFest, ...gMain];
-  const deep = await decodeAndDeepFetchArticles(allNews, mainTerms, 6);
+  const deep = await decodeAndDeepFetchArticles(allNews, mainTerms, 6, region);
 
   const verifiedTicketEntries = [];
   const inspectedMap = new Map();
@@ -1002,6 +1059,9 @@ async function investigateArtistInRegion(profile, region) {
     }).join(' ｜ ');
     console.log(`      📰 近30日最新：${previewRecent}`);
   }
+  if (deep.fetchLogs && deep.fetchLogs.length > 0) {
+    console.log(`      📄 深抓明細：${deep.fetchLogs.slice(0, 6).join(' ｜ ')}`);
+  }
   if (verifiedTicketEntries.length > 0) {
     console.log(`      🔗 通過實測真 Link：${verifiedTicketEntries.slice(0, 3).map(x => `${x.url} [${x.pageTitle.slice(0, 28)}]`).join(' , ')}`);
   }
@@ -1010,7 +1070,8 @@ async function investigateArtistInRegion(profile, region) {
 
   const uniqueNewsSummary = [];
   const seenT = new Set();
-  for (const n of allNews) {
+  const summarySource = (deep.rankedNews && deep.rankedNews.length > 0) ? deep.rankedNews : allNews;
+  for (const n of summarySource) {
     const k = n.title.slice(0, 20);
     if (seenT.has(k)) continue;
     seenT.add(k);
@@ -1409,7 +1470,7 @@ function toEmailCard(ev, region, trigger) {
 async function main() {
   const todayInfo = getTodayHKInfo();
   console.log('==============================================================');
-  console.log(`🚀 R!Concert V2 核對引擎 v2.6.4｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
+  console.log(`🚀 R!Concert V2 核對引擎 v2.6.5｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
   console.log(`🌏 本次涵蓋地區：${ALLOWED_REGIONS.join('、')}｜香港時間：${todayInfo.display}`);
   console.log('==============================================================\n');
 
@@ -1435,7 +1496,7 @@ async function main() {
         updated_count: 0,
         emails_sent: 0,
         ai_engine_msg: '待命中（目前無生效訂閱）',
-        notes: 'v2.6.4 巡邏正常完成'
+        notes: 'v2.6.5 巡邏正常完成'
       }
     });
     return;
@@ -1518,7 +1579,7 @@ async function main() {
             artistName: profile.canonical_artist,
             identityNote: profile.identity_note,
             regionSummaryText: region,
-            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.4 實測核對＋防誤報守衛）`,
+            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.5 實測核對＋防誤報守衛）`,
             cards: [toEmailCard(ev, region, topTrigger)]
           };
 
@@ -1616,7 +1677,7 @@ async function main() {
         artistName: profile.canonical_artist,
         identityNote: profile.identity_note,
         regionSummaryText: regions.join('、'),
-        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.4 全文交叉核對）`,
+        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.5 全文交叉核對）`,
         cards
       };
 
@@ -1653,7 +1714,7 @@ async function main() {
       updated_count: updatedEventsCount,
       emails_sent: emailsSentCount,
       ai_engine_msg: aiSummary,
-      notes: DRY_RUN ? 'v2.6.4 手動測試模式（未發信）' : `v2.6.4 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
+      notes: DRY_RUN ? 'v2.6.5 手動測試模式（未發信）' : `v2.6.5 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
     }
   });
 
