@@ -1,7 +1,12 @@
 /**
- * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.2 排序優化＋防漏報除錯版)
+ * R!Concert V2 — 港澳台三地核心核對引擎 (v2.6.3 近30日突發通道＋防舊聞淹沒版)
  * --------------------------------------------------------------------
- * v2.6.2 更新重點（不動核心搜證邏輯，專注體驗優化與潛在 Bug 修復）：
+ * v2.6.3 更新重點（保留原有 3 路搜證與全部防線，僅極簡補上 1 條近 30 日通道）：
+ * - 新增第 4 路「近 30 日突發官宣通道」(when:30d)：專防剛官宣之新一輪／同名巡演（如 2027 新騷）
+ *   被半年前高權重舊場次報導擠出 Google News RSS 前排；該通道抓得之新文置於清單最前並享深抓優先權。
+ * - Log 搜證摘要同步顯示「近30日:X」篇數，方便於 Actions Log 一眼核對最新官宣是否入網。
+ *
+ * 完整繼承 v2.6.2 / v2.6.1 / v2.6 / v2.5 全部功能：
  * 1. Email 情報卡強制排序（解決舊場次佔據開信頂部問題）：
  *    首封確認報告依序置頂「加場發售 → 發售中 → 已官宣 → 已售罄 → 監察中」，
  *    所有「已結束 (PAST_CONCERT)」舊場次強制沉底；同狀態下按開騷日期由近至遠排列。
@@ -46,6 +51,7 @@ const REGION_META = {
     flag: '🇭🇰',
     newsLocale: { hl: 'zh-HK', gl: 'HK', ceid: 'HK:zh-Hant' },
     queryTerms: '("香港" OR "紅館" OR "啟德" OR "亞博" OR "西九" OR "麥花臣" OR "竹翠公園" OR "中環海濱" OR "演藝學院" OR "Clockenflap" OR "Hong Kong")',
+    recentRegionTerms: '("香港" OR "紅館" OR "啟德" OR "亞博" OR "Hong Kong")',
     ticketKeywords: '票價 OR 公開發售 OR 優先訂票 OR 快達票 OR Cityline OR URBTIX OR Ticketflap OR "Live Nation" OR 懶人包 OR 附連結',
     festivalKeywords: '音樂節 OR Clockenflap OR Waterbomb OR 西九 OR 陣容 OR 時間表 OR Timetable OR Festival',
     defaultPlatforms: ['hkticketing', 'cityline', 'urbtix', 'ticketflap']
@@ -54,6 +60,7 @@ const REGION_META = {
     flag: '🇲🇴',
     newsLocale: { hl: 'zh-HK', gl: 'HK', ceid: 'HK:zh-Hant' },
     queryTerms: '("澳門" OR "威尼斯人" OR "銀河綜藝館" OR "倫敦人" OR "新濠影滙" OR "百老匯" OR "Macau")',
+    recentRegionTerms: '("澳門" OR "威尼斯人" OR "銀河" OR "倫敦人" OR "Macau")',
     ticketKeywords: '票價 OR 公開發售 OR 優先訂票 OR 金光票務 OR 銀河票務 OR 澳門售票網 OR 大麥 OR 懶人包',
     festivalKeywords: '音樂節 OR 音樂盛典 OR 拼盤 OR 陣容 OR 時間表 OR Festival',
     defaultPlatforms: ['cotaiticketing', 'galaxymacau', 'macauticket', 'damai']
@@ -62,6 +69,7 @@ const REGION_META = {
     flag: '🇹🇼',
     newsLocale: { hl: 'zh-TW', gl: 'TW', ceid: 'TW:zh-Hant' },
     queryTerms: '("台灣" OR "台北" OR "高雄" OR "小巨蛋" OR "大巨蛋" OR "高雄巨蛋" OR "世運主場館" OR "北流" OR "高流" OR "林口體育館" OR "大港開唱" OR "Taipei" OR "Kaohsiung")',
+    recentRegionTerms: '("台灣" OR "台北" OR "高雄" OR "小巨蛋" OR "大巨蛋")',
     ticketKeywords: '票價 OR 搶票 OR 售票 OR 購票連結 OR 售票網頁 OR 拓元 OR tixcraft OR KKTIX OR 寬宏 OR ibon OR 遠大 OR 年代售票 OR "Live Nation" OR 座位圖',
     festivalKeywords: '音樂節 OR 音樂祭 OR 大港開唱 OR 浪人祭 OR 浮現祭 OR 霓虹綠洲 OR 陣容 OR 時間表 OR Timetable OR Festival',
     defaultPlatforms: ['tixcraft', 'kktix', 'kham', 'ibon']
@@ -747,7 +755,7 @@ async function fetchGoogleNewsRss(query, locale = { hl: 'zh-HK', gl: 'HK', ceid:
 }
 
 function scoreNewsForDeepFetch(item) {
-  let score = 0;
+  let score = item._fromRecent ? 40 : 0;
   const title = item.title || '';
   const src = item.source || '';
 
@@ -943,14 +951,18 @@ async function investigateArtistInRegion(profile, region) {
   const gQueryMain = `(${kwOr}) ${regMeta.queryTerms} (演唱會 OR 開騷 OR 開唱 OR 門票 OR 公售 OR 搶票 OR 優先 OR 抽籤 OR Concert) -展覽 -特展 -媒體展 -電影 -快閃店`;
   const gQueryTicket = `(${kwOr}) "${region}" (${regMeta.ticketKeywords}) -展覽 -特展 -快閃店`;
   const gQueryFestival = `(${kwOr}) "${region}" (${regMeta.festivalKeywords})`;
+  // v2.6.3：第 4 路「近 30 日突發通道」，專防剛官宣新騷被舊場次高權重報導淹沒
+  const gQueryRecent = `(${kwOr}) ${regMeta.recentRegionTerms || `"${region}"`} (演唱會 OR 門票 OR 音樂節 OR Concert) when:30d -展覽 -快閃店`;
 
-  const [gMain, gTicket, gFest] = await Promise.all([
+  const [gRecent, gMain, gTicket, gFest] = await Promise.all([
+    fetchGoogleNewsRss(gQueryRecent, regMeta.newsLocale, 6),
     fetchGoogleNewsRss(gQueryMain, regMeta.newsLocale, 8),
     fetchGoogleNewsRss(gQueryTicket, regMeta.newsLocale, 8),
     fetchGoogleNewsRss(gQueryFestival, regMeta.newsLocale, 6)
   ]);
 
-  const allNews = [...gTicket, ...gFest, ...gMain];
+  gRecent.forEach(item => { item._fromRecent = true; });
+  const allNews = [...gRecent, ...gTicket, ...gFest, ...gMain];
   const deep = await decodeAndDeepFetchArticles(allNews, mainTerms, 6);
 
   const verifiedTicketEntries = [];
@@ -975,7 +987,7 @@ async function investigateArtistInRegion(profile, region) {
 
   const verifiedTicketUrls = verifiedTicketEntries.map(x => x.url);
 
-  console.log(`   🔎 [${profile.canonical_artist} - ${region}] 搜證完成：新聞(${allNews.length})｜解碼(${deep.decodedCount})｜深抓全文(${deep.fetchedPages.length})｜實測通過真Link(${verifiedTicketEntries.length})`);
+  console.log(`   🔎 [${profile.canonical_artist} - ${region}] 搜證完成：新聞(${allNews.length}｜近30日:${gRecent.length})｜解碼(${deep.decodedCount})｜深抓全文(${deep.fetchedPages.length})｜實測通過真Link(${verifiedTicketEntries.length})`);
   if (verifiedTicketEntries.length > 0) {
     console.log(`      🔗 通過實測真 Link：${verifiedTicketEntries.slice(0, 3).map(x => `${x.url} [${x.pageTitle.slice(0, 28)}]`).join(' , ')}`);
   }
@@ -1383,7 +1395,7 @@ function toEmailCard(ev, region, trigger) {
 async function main() {
   const todayInfo = getTodayHKInfo();
   console.log('==============================================================');
-  console.log(`🚀 R!Concert V2 核對引擎 v2.6.2｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
+  console.log(`🚀 R!Concert V2 核對引擎 v2.6.3｜模式：${DRY_RUN ? '🧪 DRY_RUN（寫入 Sheet＋模擬發信）' : '🔥 LIVE（正式發信）'}`);
   console.log(`🌏 本次涵蓋地區：${ALLOWED_REGIONS.join('、')}｜香港時間：${todayInfo.display}`);
   console.log('==============================================================\n');
 
@@ -1409,7 +1421,7 @@ async function main() {
         updated_count: 0,
         emails_sent: 0,
         ai_engine_msg: '待命中（目前無生效訂閱）',
-        notes: 'v2.6.2 巡邏正常完成'
+        notes: 'v2.6.3 巡邏正常完成'
       }
     });
     return;
@@ -1492,7 +1504,7 @@ async function main() {
             artistName: profile.canonical_artist,
             identityNote: profile.identity_note,
             regionSummaryText: region,
-            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.2 實測核對＋防誤報守衛）`,
+            aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.3 實測核對＋防誤報守衛）`,
             cards: [toEmailCard(ev, region, topTrigger)]
           };
 
@@ -1590,7 +1602,7 @@ async function main() {
         artistName: profile.canonical_artist,
         identityNote: profile.identity_note,
         regionSummaryText: regions.join('、'),
-        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.2 全文交叉核對）`,
+        aiStatusMsg: `✅ ${AI_STATS.lastSuccess}（v2.6.3 全文交叉核對）`,
         cards
       };
 
@@ -1627,7 +1639,7 @@ async function main() {
       updated_count: updatedEventsCount,
       emails_sent: emailsSentCount,
       ai_engine_msg: aiSummary,
-      notes: DRY_RUN ? 'v2.6.2 手動測試模式（未發信）' : `v2.6.2 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
+      notes: DRY_RUN ? 'v2.6.3 手動測試模式（未發信）' : `v2.6.3 港澳台巡邏完成（監察 ${watchGroups.size} 組）`
     }
   });
 
